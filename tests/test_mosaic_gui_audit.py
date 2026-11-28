@@ -63,10 +63,19 @@ def _mosaic_10x() -> Mosaic:
     return m
 
 
-def _draw_mosaic_tab(w):
+def _draw_mosaic_tab(w, timeout=20.0):
+    """Show the Mosaic tab and refresh it until it holds an image: the engine renders the mosaic view
+    asynchronously (at most twice a second), so right after the first keyframe there may be nothing to draw yet
+    (a slow macOS runner read None here)."""
     w.tabs.setCurrentIndex(1)
-    w.last_mosaic_version = -1
-    w._tick()
+    t0 = time.time()
+    while True:
+        w.last_mosaic_version = -1
+        w._tick()
+        if w.p_mosaic.data is not None or time.time() - t0 > timeout:
+            return
+        QApplication.processEvents()
+        time.sleep(0.05)
 
 
 @pytest.mark.parametrize("recorded", [True, False], ids=["scale-in-state", "older-file"])

@@ -51,6 +51,7 @@ def test_the_displayed_average_follows_a_trembling_view(tremor):
     assert _rms(shown, clean) < 0.6 * 4.0  # better than any single frame
 
 
+@pytest.mark.characterization("a still view averaged correctly before the alignment; this guards that it still does")
 def test_a_still_view_averages_exactly_as_before():
     """Measured 1.54 DN against 4 / sqrt(8) = 1.41 DN (the first frames of the buffer are shifted by registration
     noise of ~0.01 px only)."""

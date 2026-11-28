@@ -1,6 +1,7 @@
 # PyInstaller spec for the portable MicroTopos executables (used by packaging/build.py).
 # -*- mode: python -*-
 import sys
+from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
@@ -8,6 +9,7 @@ hidden = collect_submodules("pyqtgraph", filter=lambda m: not m.startswith(("pyq
 hidden += collect_submodules("OpenGL") + collect_submodules("skimage")
 hidden += collect_submodules("serial")  # Grbl stage driver; the platform-specific list_ports_* modules load by name
 datas = collect_data_files("pyqtgraph", excludes=["**/examples/**"]) + collect_data_files("skimage")
+datas.append((str(Path(SPECPATH).parent / "microtopos" / "gui" / "icons"), "microtopos/gui/icons"))
 
 a = Analysis(
     ["entry.py"],

@@ -17,18 +17,18 @@ On Windows and macOS, start it normally and choose *Simulator (synthetic specime
 image::overview-start.png[The window right after start: checklist on the left, coach line and live image in the middle, telemetry on the right]
 
 * *Left: the checklist.* Six steps, each with a status chip. Click a step to open its settings below the list.
-* *Middle: the coach line and the views.* The blue-edged line above the tabs always says what is happening and what to do next. The status chips in the header show the motion state (`DWELL`, `PAN`, `Z_SWEEP`), the source, and the X-Y and Z calibration state.
-* *Right: telemetry.* The sharpness trace, the focus-sweep coverage, reconstruction progress and exports.
+* *Middle: the coach line and the views.* The blue-edged line above the tabs always says what is happening and what to do next. The status chips in the header show the motion state (*Still*, *Panning*, *Sweep*), and the source. When a camera is selected, they also show its X-Y and Z calibration state.
+* *Right: telemetry.* The sharpness trace, the focus-sweep coverage, reconstruction controls and expandable diagnostics.
 
 == 2. Make a height map
 
-Open step 1, *Camera*. The *Demo* box is shown only for the simulator. Click *Focus sweep*: the simulated focus knob turns from below the surface, through focus, to above it.
+Open step 1, *Camera*. In *Simulator demo*, click *Run focus sweep*: the simulated focus knob turns from below the surface, through focus, to above it.
 
-image::live-sweep.png[A focus sweep in progress; the header says Z_SWEEP and the coach line counts frames and coverage]
+image::live-sweep.png[A focus sweep in progress; the header says Sweep and the coach line counts frames and coverage]
 
 Watch three things:
 
-* the header chip changes to `Z_SWEEP` and counts frames;
+* the header chip changes to *Sweep* and counts frames;
 * the coach line reports how much of the field has gone *blurry → sharp → blurry*, which must reach 50 %;
 * the *Focus sweep coverage* map on the right fills in where each pixel has passed through focus.
 
@@ -50,8 +50,8 @@ The height map you just made is pinned to the place where it was measured. Use t
 
 == 4. Save your work
 
-* menu:Telemetry[Save] (kbd:[Ctrl+S]) saves a session: the height map, all-in-focus image, mosaic and report. *Open* (kbd:[Ctrl+O]) restores it.
-* *.gsf* opens in https://gwyddion.net[Gwyddion]; *TIFF* is a 32-bit float height image; *STL* is a 3D mesh for printing or CAD; *Report* (kbd:[Ctrl+E]) writes JSON, CSV and PNG files.
+* menu:File[Save session] (kbd:[Ctrl+S]) saves a session: the height map, all-in-focus image, mosaic and report. *Open session* (kbd:[Ctrl+O]) restores it.
+* Under menu:File[Export], *.gsf* opens in https://gwyddion.net[Gwyddion]; *TIFF* is a 32-bit float height image; *STL* is a 3D mesh for printing or CAD; *Report bundle* (kbd:[Ctrl+E]) writes JSON, CSV and PNG files.
 
 == Next
 

@@ -3,14 +3,16 @@
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pyqtgraph as pg
-from PySide6.QtCore import QStandardPaths
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QStandardPaths, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QToolButton
 
 
 @pytest.fixture(scope="module")
@@ -38,10 +40,10 @@ def _settle(app, n=6):
         app.processEvents()
 
 
-def test_header_buttons_and_height_do_not_move_while_chips_change(window):
-    """The fps chip changes text every frame and CLIPPING toggles with the exposure: neither may move the header
-    buttons between rows or change the header height (the "Light theme" button flickered between two rows)."""
+def test_capture_button_and_header_stay_in_place_while_chips_change(window):
+    """Fluctuating telemetry and capture warnings must never move a live capture target under the pointer."""
     app, w = window
+    assert w.btn_manual.isVisible() and w.tabs.currentWidget().isAncestorOf(w.btn_manual)
     # a middle panel as narrow as on a 1920 px screen with both side panels open, where the old header wrapped
     texts = ["9.9 fps in · 9.9 processed", "12.5 fps in · 12.1 processed", "25.0 fps in · 24.9 processed",
              "0.0 fps in · 0.0 processed"]
@@ -52,13 +54,103 @@ def test_header_buttons_and_height_do_not_move_while_chips_change(window):
     for i in range(16):
         w.chip_fps.set(texts[i % len(texts)], "neutral")
         w.chip_sat.setVisible(i % 3 == 0)
-        w.chip_state.set(["DWELL", "PAN", "Z_SWEEP  37 frames", "OBJECTIVE_CHANGE"][i % 4], "info")
+        w.chip_state.set(["Still", "Panning", "Sweep · 37 frames", "View changed"][i % 4], "info")
         _settle(app, 3)
-        g = w.btn_theme.geometry()
-        seen.add((w.btn_theme.mapTo(w, g.topLeft() * 0).toTuple(), w.centralWidget().layout().itemAt(0).geometry().height()))
+        seen.add((w.btn_manual.mapTo(w, w.btn_manual.rect().center()).toTuple(),
+                  w.centralWidget().layout().itemAt(0).geometry().height()))
     assert len(seen) == 1, f"header moved: {sorted(seen)}"
     w.resizeDocks([w.dock_left, w.dock_right], [360, 390], pg.QtCore.Qt.Horizontal)
     _settle(app)
+
+
+def test_preview_and_capture_are_independently_keyboard_operable(window):
+    from microtopos.kinematics import Override
+
+    app, w = window
+    preview = next(b for b in w.tabs.currentWidget().findChildren(QToolButton) if b.text() == "Preview options")
+    assert preview.isVisible() and not w.chk_rgb.isVisible()
+    preview.setFocus()
+    QTest.keyClick(preview, Qt.Key_Space)
+    assert w.chk_rgb.isVisible()
+    w.chk_rgb.setFocus()
+    QTest.keyClick(w.chk_rgb, Qt.Key_Space)
+    assert w.engine.color_mode and w.engine.sm.override == Override.AUTO
+    QTest.keyClick(preview, Qt.Key_Space)
+    assert not w.chk_rgb.isVisible() and w.engine.color_mode
+    w.btn_manual.click()
+    assert w.btn_manual.text() == "Finish Z capture" and w.engine.sm.override == Override.Z
+    w.btn_manual.click()
+    assert w.btn_manual.text() == "Start Z capture" and w.engine.sm.override == Override.AUTO
+    w.p_live.setFocus()
+    QTest.keyClick(w.p_live, Qt.Key_Space)
+    assert w.engine.sm.override == Override.Z
+    QTest.keyClick(w.p_live, Qt.Key_Space)
+    assert w.engine.sm.override == Override.AUTO
+    w.chk_rgb.setChecked(False)
+    _settle(app)
+
+
+def test_menus_work_with_telemetry_closed(window, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    app, w = window
+    menus = {a.text().replace("&", ""): a.menu() for a in w.menuBar().actions()}
+    view = {a.text(): a for a in menus["View"].actions()}
+    view["Telemetry"].trigger()
+    assert not w.dock_right.isVisible() and not view["Telemetry"].isChecked()
+    try:
+        dialogs = []
+
+        def choose(parent, title, *args):
+            dialogs.append(title)
+            return "", ""
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
+        actions = {a.text().replace("&", ""): a for a in menus["File"].actions()}
+        actions["Open session…"].trigger()
+        assert dialogs == ["Open session"]
+        report = next(a for a in actions["Export"].menu().actions() if a.text() == "Report bundle…")
+        report.trigger()
+        assert w.toast.text() == "Nothing to export yet."
+        dark = w.dark
+        view["Dark theme"].trigger()
+        assert w.dark != dark and view["Dark theme"].isChecked() == w.dark
+        view["Dark theme"].trigger()
+    finally:
+        view["Reset panel layout"].trigger()
+        _settle(app)
+    assert w.dock_right.isVisible() and view["Telemetry"].isChecked()
+
+
+def test_running_job_can_be_cancelled_with_telemetry_closed(window):
+    from microtopos.gui.main_window import Job
+
+    app, w = window
+    finish = threading.Event()
+    results = []
+
+    def work(progress, cancelled):
+        progress(0.375, "Processing")
+        finish.wait(10)
+        return cancelled()
+
+    w.dock_right.hide()
+    job = Job(work, label="Reconstruction")
+    try:
+        assert w._start_job(job, results.append, main=True)
+        for _ in range(100):
+            QTest.qWait(10)
+            if w.prog.value() == 375:
+                break
+        assert w.prog.isVisible() and w.prog.value() == 375
+        assert w.btn_cancel.isVisible() and w.btn_cancel.isEnabled()
+        QTest.mouseClick(w.btn_cancel, Qt.LeftButton)
+    finally:
+        finish.set()
+        assert job.wait(5000)
+        _settle(app)
+        w.dock_right.show()
+    assert results == [True] and not w.prog.isVisible()
 
 
 # Limits on what the window may demand of the screen. Fonts differ between platforms (Qt's offscreen platform has the

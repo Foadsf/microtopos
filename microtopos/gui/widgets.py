@@ -5,7 +5,15 @@ from __future__ import annotations
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QGraphicsOpacityEffect,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from .theme import RADIUS, hex_rgb
 
@@ -61,11 +69,13 @@ class Chip(QLabel):
 
     def set(self, text: str, kind: str | None = None, tip: str | None = None):
         self.setText(text)
-        if kind:
+        if kind and kind != self.kind:
             self.kind = kind
+            self._apply()
+        else:
+            self._stick()
         if tip is not None:
             self.setToolTip(tip)
-        self._apply()
 
     def retheme(self, tokens: dict):
         self.tokens = tokens
@@ -87,6 +97,9 @@ class Chip(QLabel):
             return
         col = {"success": t["success"], "warning": t["warning"], "danger": t["danger"], "info": t["accent"],
                "neutral": t["muted"]}.get(self.kind, t["muted"])
+        if self.objectName() == "stepStatus":
+            self.setStyleSheet(f"color: {col}; padding-right: 4px; font-size: 12px;")
+            return
         r, g, b = hex_rgb(col)
         self.setStyleSheet(f"background: rgba({r},{g},{b},0.16); color: {col}; border: 1px solid rgba({r},{g},{b},0.5);"
                            f" border-radius: {RADIUS + 4}px; padding: 3px 10px; font-weight: 700; font-size: 12px;")
@@ -328,6 +341,24 @@ class ImagePanel(pg.GraphicsLayoutWidget):
             self.readout.hide()
 
 
+def disclosure(title: str, content: QWidget) -> QToolButton:
+    """A keyboard-accessible disclosure that preserves settings while collapsed."""
+    button = QToolButton()
+    button.setText(title)
+    button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+    button.setCheckable(True)
+    button.setFocusPolicy(Qt.TabFocus)
+    button.setArrowType(Qt.RightArrow)
+    content.hide()
+
+    def expand(opened: bool):
+        button.setArrowType(Qt.DownArrow if opened else Qt.RightArrow)
+        content.setVisible(opened)
+
+    button.toggled.connect(expand)
+    return button
+
+
 def section(title: str, *widgets, hint: str | None = None) -> QWidget:
     """Titled vertical group used in the side panels."""
     box = QWidget()
@@ -375,7 +406,9 @@ class FlowBar:
         lay = QHBoxLayout(group)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
-        lay.addWidget(QLabel(caption))
+        label = QLabel(caption)
+        label.setBuddy(w)
+        lay.addWidget(label)
         lay.addWidget(w)
         self._flow.addWidget(group)
 

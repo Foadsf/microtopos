@@ -27,6 +27,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="microtopos-shots-")
     os.environ["XDG_DATA_HOME"] = tmp
     os.environ["XDG_CONFIG_HOME"] = tmp
+    os.environ["MICROTOPOS_SETTINGS_DIR"] = tmp
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -38,7 +39,7 @@ def main():
     from microtopos.gui.main_window import MainWindow
     from microtopos.gui.smoke import pump, wait_frames
 
-    w = MainWindow(simulator_only=True)
+    w = MainWindow(simulator_only=True, data_dir=Path(tmp))
     W, H = (int(v) for v in a.size.split("x"))
     w.resize(W, H)
     w.show()
@@ -160,13 +161,11 @@ def main():
     shot("live-rotated")
     w.sp_rot.setValue(0.0)
 
-    # light theme, for the landing page
-    w._toggle_theme()
+    # Capture both appearances from the same result, starting in the first-launch theme.
     w.tabs.setCurrentIndex(3)
     w._open_step(5)
     shot("overview-light")
     w._toggle_theme()
-    w.tabs.setCurrentIndex(3)
     shot("overview-dark")
     w.close()
     pump(app, 0.5)

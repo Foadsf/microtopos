@@ -30,7 +30,7 @@ def run_gui_smoke(seconds: float = 60.0, out=print) -> bool:
     sys.excepthook = lambda t, v, tb: errors.append("".join(traceback.format_exception(t, v, tb)))
     pg.setConfigOptions(imageAxisOrder="row-major")
     app = QApplication.instance() or QApplication([])
-    w = MainWindow(simulator_only=True)
+    w = MainWindow(simulator_only=True, data_dir=Path(tmp))
     w.show()
     log: list[str] = []
     results: list[dict] = []
@@ -127,7 +127,7 @@ def run_gui_smoke(seconds: float = 60.0, out=print) -> bool:
     step("profile follows the confidence view", profile_confidence)
 
     def panels():
-        w.btn_left.click()
+        w.dock_left.toggleViewAction().trigger()
         app.processEvents()
         assert not w.dock_left.isVisible()
         w._reset_layout()

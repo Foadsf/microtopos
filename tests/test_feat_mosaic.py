@@ -837,17 +837,22 @@ def test_saving_a_session_serializes_the_live_mosaic_under_the_engine_lock(windo
     assert len(load_session(tmp_path / "s.npz")[0]["mosaic"].keyframes) == len(live.keyframes)
 
 
-def test_gui_flags_a_camera_mode_the_calibration_does_not_cover(window, qapp):
+def test_gui_flags_a_camera_mode_the_calibration_does_not_cover(window, qapp, monkeypatch):
     w = window
+    assert not w.chip_xy.isVisible()  # simulator scales are independent of stored camera calibration
+    monkeypatch.setattr(w, "sim_source", None)
     c = w.store.get(w.obj)
     c.lateral_um_per_px_full, c.lateral_frame = 0.33, (640, 360)
     real = w.engine.snapshot
-    for shape, cal in (((1080, 1920), True), ((1080, 1440), False)):
+    for shape, cal in (((1080, 1920), True), ((720, 1280), True), ((1080, 1440), False)):
         monkeypatch_snap = dataclasses.replace(real(), frame_shape=shape)
         w.engine.snapshot = lambda s=monkeypatch_snap: s
         w._refresh_checklist()
         text, tip = w.chip_xy.text(), w.chip_xy.toolTip()
+        assert w.chip_xy.isVisible()
         assert ("CAL " in text) == cal and ("NOMINAL" in text) == (not cal)
+        if cal:
+            assert f"{0.33 * 1920 / shape[1]:.3f} µm/px" in text
         assert ("Not calibrated for this camera mode" in tip) == (not cal)
     del w.engine.snapshot
 

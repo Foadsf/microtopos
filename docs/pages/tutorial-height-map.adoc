@@ -7,9 +7,9 @@ A microscope objective shows only a thin slice of the sample sharply: its depth 
 
 * Select the right objective in step 2, or press kbd:[1] to kbd:[4]. It sets the focus windows and the roughness filter.
 * Keep exposure manual (the default). Automatic exposure changes the brightness between frames and corrupts the sharpness comparison.
-* Turn *Show clipped pixels* on (the default) under the Live view. Magenta stripes mark saturated pixels: they have no texture, so there is no focus signal there. Lower the exposure, or use *Set once* in step 1, until the stripes are gone.
+* Turn *Show clipped pixels* on (the default) in the Live tab’s *Preview options*. Magenta stripes mark saturated pixels: they have no texture, so there is no focus signal there. Lower the exposure, or open *Advanced camera settings* in step 1 and use *Set once*, until the stripes are gone.
 
-image::step-camera.png[Step 1: camera, capture size, exposure with Set once, view rotation,role=narrow]
+image::step-camera.png[Camera step with source selection and advanced settings,role=narrow]
 
 == The sweep
 
@@ -18,9 +18,9 @@ image::step-camera.png[Step 1: camera, capture size, exposure with Set once, vie
 . *Turn slowly the other way.* The image comes into focus, area by area, then goes blurry again. About 5–10 seconds for the whole sweep is right: at 12.5 frames per second that gives 60–120 frames.
 . *Keep turning until the whole field is blurry again*, then stop and take your hand off the knob.
 
-While you turn, the header shows `Z_SWEEP` and the coach line reports the share of the field that has gone *blurry → sharp → blurry*:
+While you turn, the header shows *Sweep* and the coach line reports the share of the field that has gone *blurry → sharp → blurry*:
 
-image::live-sweep.png[During the sweep: Z_SWEEP chip, frame count and coverage on the coach line, coverage map on the right]
+image::live-sweep.png[During the sweep: Sweep indicator, frame count and coverage on the coach line, coverage map on the right]
 
 The sweep is used only when at least 50 % of the field has passed completely through focus. A short refocus, or a sweep that stops at sharp, is ignored. The coach line says so, so you know to try again. If you turn back through focus during the sweep, the reversal is detected and only one direction is used.
 

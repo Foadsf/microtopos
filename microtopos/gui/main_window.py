@@ -98,13 +98,14 @@ from .widgets import (
     FlowWidget,
     ImagePanel,
     Toast,
+    disclosure,
     frame_percentile,
     section,
     stretch_levels,
 )
 
-DEFAULT_LEFT_DOCK_WIDTH = 420  # the session panel and the telemetry panel keep these widths (never below their
-DEFAULT_RIGHT_DOCK_WIDTH = 340  # minimum); the middle panel, which shows the image, gets all the rest
+DEFAULT_LEFT_DOCK_WIDTH = 352  # docks can still grow to fit their controls or a saved layout
+DEFAULT_RIGHT_DOCK_WIDTH = 308
 
 OPTICS_NOTES = """
 <h3>What software can and cannot fix</h3>
@@ -337,13 +338,15 @@ def app_settings() -> QSettings:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, simulator_only: bool = False, replay: str | None = None, verbose: bool = False):
+    def __init__(self, simulator_only: bool = False, replay: str | None = None, verbose: bool = False,
+                 *, data_dir: Path | None = None):
         super().__init__()
         opencv_threads()
         self.settings = app_settings()
-        self.dark = self.settings.value("dark", True, type=bool)
+        self.dark = self.settings.value("dark", False, type=bool)
         self.t = DARK if self.dark else LIGHT
-        data_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation) or Path.home() / ".microtopos")
+        if data_dir is None:
+            data_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation) or Path.home() / ".microtopos")
         self.data_dir = data_dir
         self.store = CalibrationStore(data_dir)
         self.objset = objlib.load_set(data_dir)  # the user's objectives; the built-in set if none was saved
@@ -365,6 +368,7 @@ class MainWindow(QMainWindow):
         self.prev_result: dict | None = None
         self.repeat_armed = False
         self.job: Job | None = None  # the reconstruction / metrology job (one at a time)
+        self.progress_job: Job | None = None  # the worker currently displayed below the workspace
         self.sr_job: Job | None = None
         self.jobs: list[Job] = []  # every job still owned by the window (joined on close)
         self.sr_scale = 2          # super-resolution linear scale (SR control strip)
@@ -390,7 +394,8 @@ class MainWindow(QMainWindow):
         self.replay = replay
 
         self.setWindowTitle(f"MicroTopos {__version__}")
-        self.resize(1560, 940)
+        desktop = self.screen().availableGeometry()
+        self.resize(min(1560, desktop.width() - 24), min(940, desktop.height() - 64))
         self._build()
         self._shortcuts()
         self.engine.start()
@@ -425,22 +430,16 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(central)
         v.setContentsMargins(8, 8, 8, 8)
         v.setSpacing(8)
-        # header: the chips wrap onto a second row on narrow windows instead of forcing a wide minimum; the buttons
-        # sit in a fixed group on the right, so a chip whose text changes every frame can never push them between
-        # rows (the "Light theme" button used to flicker between the first and second row)
+        # Capture status stays visible whichever view is open.
         head = FlowWidget()
-        title = QLabel("MicroTopos")
-        title.setObjectName("title")
-        head.addWidget(title)
-        ctx = QLabel("CAPTURE")
+        ctx = QLabel("Live capture")
         ctx.setObjectName("ctx")
         ctx.setToolTip("The chips on this row describe the live capture: source, motion, and the calibration of the "
                        "objective selected now. The selected result has its own line below.")
         head.addWidget(ctx)
-        self.chip_state = Chip("DWELL", "success", sticky=True)
-        self.chip_state.reserve("OBJECTIVE_CHANGE", "Z_SWEEP  888 frames")
-        self.chip_state.setToolTip("Motion state detected from the video: DWELL (still), PAN (X-Y moving), "
-                                   "Z_SWEEP (focus moving), OBJECTIVE_CHANGE")
+        self.chip_state = Chip("Waiting", "neutral", sticky=True)
+        self.chip_state.reserve("View changed", "Sweep · 888 frames")
+        self.chip_state.setToolTip("Motion detected in the incoming frames")
         # every header chip reserves its widest text, so no later text (NO FRAMES, XY CAL, Z EST ...) re-wraps the row
         self.chip_xy = Chip(sticky=True)
         self.chip_xy.reserve("XY NOMINAL 88.888 µm/px")
@@ -462,32 +461,9 @@ class MainWindow(QMainWindow):
             sp.setRetainSizeWhenHidden(True)
             c.setSizePolicy(sp)
             c.hide()
-        # CLIPPING toggles with every exposure change, so it comes last: showing it moves no other chip
-        for w in (self.chip_rec, self.chip_state, self.chip_src, self.chip_xy, self.chip_z, self.chip_rad, self.chip_fps,
-                  self.chip_sat):
+        for w in (self.chip_src, self.chip_state, self.chip_xy, self.chip_z, self.chip_rad, self.chip_rec, self.chip_sat):
             head.addWidget(w)
-        buttons = QHBoxLayout()
-        buttons.setSpacing(6)
-        self.btn_left = self._btn("◧", lambda c: self.dock_left.setVisible(c), "Show or hide the session checklist")
-        self.btn_right = self._btn("◨", lambda c: self.dock_right.setVisible(c), "Show or hide the telemetry panel")
-        for b in (self.btn_left, self.btn_right):
-            b.setCheckable(True)
-            b.setChecked(True)
-            b.setAccessibleName(b.toolTip())
-            buttons.addWidget(b)
-        buttons.addWidget(self._btn("Reset layout", self._reset_layout, "Restore the default panel layout"))
-        self.btn_theme = QPushButton()
-        self.btn_theme.clicked.connect(self._toggle_theme)
-        # sized for the longer of its two labels, so switching theme does not resize the group
-        self.btn_theme.setMinimumWidth(max(self.btn_theme.fontMetrics().horizontalAdvance(s)
-                                           for s in ("Light theme", "Dark theme")) + 28)
-        buttons.addWidget(self.btn_theme)
-        header = QHBoxLayout()
-        header.setSpacing(12)
-        header.addWidget(head, 1)
-        header.addLayout(buttons)
-        header.setAlignment(buttons, Qt.AlignTop)
-        v.addLayout(header)
+        v.addWidget(head)
         self.banner = Banner(self.t)
         v.addWidget(self.banner)
         self.guide = QLabel()
@@ -556,7 +532,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._wrap(self.p_live, self._live_bar(), self.replay_widget), "Live")
         self.tabs.addTab(self._wrap(self.p_mosaic, self._mosaic_bar()), "Mosaic")
         self.tabs.addTab(self._wrap(self.p_edf, self._edf_bar()), "All-in-focus")
-        self.tabs.addTab(self._wrap(self.p_height, self._height_bar(), self.prof_plot, self.prof_label), "Height")
+        self.height_controls = QWidget()
+        self.height_controls.setLayout(self._height_bar())
+        self.tabs.addTab(self._wrap(self.height_controls, self.p_height, self.prof_plot, self.prof_label), "Height")
+        self.tabs.currentChanged.connect(lambda i: self.btn_view_height.setVisible(i != 3))
         self.tab3d = QWidget()
         self._build_3d()
         self.tabs.addTab(self.tab3d, "3D")
@@ -568,6 +547,7 @@ class MainWindow(QMainWindow):
 
         self._build_left()
         self._build_right()
+        self._build_menus()
         # status labels in the tool bars wrap instead of setting the window's minimum width
         from PySide6.QtWidgets import QSizePolicy
         for lab in (self.lbl_live, self.lbl_mosaic, self.lbl_hlegend, self.lbl_edf, self.lbl_height, self.lbl_3d,
@@ -608,14 +588,15 @@ class MainWindow(QMainWindow):
 
     def _live_bar(self):
         h = FlowBar()
+        preview = FlowWidget()
         self.chk_focus = QCheckBox("Outline in-focus regions")
         self.chk_focus.setToolTip("During a focus sweep, outlines the areas that are currently at (or near) their sharpest")
         self.chk_focus.setChecked(False)
-        h.addWidget(self.chk_focus)
+        preview.addWidget(self.chk_focus)
         self.chk_zebra = QCheckBox("Show clipped pixels")
         self.chk_zebra.setToolTip("Magenta stripes where the image is saturated (≥ 250): lower the exposure there")
         self.chk_zebra.setChecked(True)
-        h.addWidget(self.chk_zebra)
+        preview.addWidget(self.chk_zebra)
         self.chk_stretch = QCheckBox("Stretch brightness")
         self.chk_stretch.setToolTip("Display only: spreads a dim image's own brightness range over the full grey scale "
                                     "so you can see it. The recorded frames, measurements and the cursor readout keep "
@@ -623,11 +604,11 @@ class MainWindow(QMainWindow):
         self.chk_stretch.setChecked(self.settings.value("live_stretch", False, type=bool))
         self.chk_stretch.toggled.connect(lambda on: self.settings.setValue("live_stretch", on))
         self._stretch = None
-        h.addWidget(self.chk_stretch)
+        preview.addWidget(self.chk_stretch)
         self.chk_rgb = QCheckBox("Colour preview (RGB)")
         self.chk_rgb.setToolTip("Render the camera's colour frame instead of the luma channel (needs a colour camera)")
         self.chk_rgb.toggled.connect(self._set_color_mode)
-        h.addWidget(self.chk_rgb)
+        preview.addWidget(self.chk_rgb)
         self.btn_wb = QPushButton("White balance")
         self.btn_wb.setToolTip("Set the colour balance from the current view (grey world: the mean of the pixels that "
                                "are neither dark nor clipped becomes neutral). Applies to colour images only, never to "
@@ -635,38 +616,60 @@ class MainWindow(QMainWindow):
         self.btn_wb.clicked.connect(self._set_white_balance)
         self.btn_wb.setContextMenuPolicy(Qt.CustomContextMenu)
         self.btn_wb.customContextMenuRequested.connect(lambda _p: self._set_white_balance(reset=True))
-        h.addWidget(self.btn_wb)
+        preview.addWidget(self.btn_wb)
+        self.btn_manual = self._btn("Start Z capture", self._toggle_manual, "Start or finish a manual focus sweep (Space)",
+                                    primary=True)
+        h.addWidget(self.btn_manual)
+        self.btn_rec = QPushButton("Record raw stream")
+        self.btn_rec.setCheckable(True)
+        self.btn_rec.setFocusPolicy(Qt.TabFocus)
+        self.btn_rec.setToolTip("Save incoming camera frames for offline replay")
+        self.btn_rec.toggled.connect(self._toggle_record)
+        h.addWidget(self.btn_rec)
+        h.addWidget(disclosure("Preview options", preview))
+        self.lbl_live = QLabel()
+        self.lbl_live.setObjectName("muted")
+        bar = h.layout()
+        bar.addWidget(preview)
+        bar.addWidget(self.lbl_live)
+        return bar
+
+    def _super_resolution_controls(self):
+        options = QWidget()
+        h = QFormLayout(options)
+        h.setContentsMargins(0, 0, 0, 0)
         self.cmb_sr_scale = QComboBox()
         self.cmb_sr_scale.addItems(["2×", "3×", "4×"])
         self.cmb_sr_scale.setCurrentText("2×")
         self.cmb_sr_scale.setFixedWidth(52)
         self.cmb_sr_scale.currentTextChanged.connect(
             lambda t: setattr(self, "sr_scale", int(t.replace("×", ""))))
-        h.addLabelled("SR scale", self.cmb_sr_scale)
+        h.addRow("Output scale", self.cmb_sr_scale)
         self.sl_sr_pixfrac = QSlider(Qt.Horizontal)
         self.sl_sr_pixfrac.setRange(3, 10)
         self.sl_sr_pixfrac.setValue(7)
-        self.sl_sr_pixfrac.setFixedWidth(70)
+        self.sl_sr_pixfrac.setToolTip("Drizzle drop size as a fraction of the input pixel")
         self.sl_sr_pixfrac.valueChanged.connect(lambda v: setattr(self, "sr_pixfrac", v / 10))
-        h.addLabelled("pixfrac", self.sl_sr_pixfrac)
-        self.chk_sr_deconv = QCheckBox("SR deconvolve")
+        drop = QHBoxLayout()
+        drop.addWidget(self.sl_sr_pixfrac)
+        value = QLabel(f"{self.sr_pixfrac:.1f}")
+        self.sl_sr_pixfrac.valueChanged.connect(lambda v: value.setText(f"{v / 10:.1f}"))
+        drop.addWidget(value)
+        h.addRow("Drop size", drop)
+        self.chk_sr_deconv = QCheckBox("Apply deconvolution")
         self.chk_sr_deconv.setChecked(True)
         self.chk_sr_deconv.toggled.connect(lambda on: setattr(self, "sr_deconvolve", on))
-        h.addWidget(self.chk_sr_deconv)
-        self.btn_rec = QPushButton("● Record raw stream")
-        self.btn_rec.setCheckable(True)
-        self.btn_rec.setFocusPolicy(Qt.TabFocus)
-        self.btn_rec.setToolTip("Save the camera's exact MJPEG frames to the 'recordings' folder for offline replay "
-                                "(uv run microtopos --replay FOLDER)")
-        self.btn_rec.toggled.connect(self._toggle_record)
-        h.addWidget(self.btn_rec)
-        self.lbl_live = QLabel()
-        self.lbl_live.setObjectName("muted")
-        h.addWidget(self.lbl_live, 1)
-        return h.layout()
+        h.addRow(self.chk_sr_deconv)
+        self.btn_sr = self._btn("Super-resolve current view", self._run_sr,
+                                "Combine still frames with sub-pixel shifts from the live view. Refused where the "
+                                "camera already samples finer than the optics resolve (stack the frames instead).")
+        h.addRow(self.btn_sr)
+        return options
 
     def _mosaic_bar(self):
         h = FlowBar()
+        options = QWidget()
+        settings = FlowBar()
         self.cmb_mview = QComboBox()
         self.cmb_mview.addItems(["Image", "Image + height overlay", "Height only"])
         self.cmb_mview.setCurrentIndex(1)
@@ -684,33 +687,33 @@ class MainWindow(QMainWindow):
         self.cmb_mblend.addItems(["feather", "multiband"])
         self.cmb_mblend.setCurrentText("feather")
         self.cmb_mblend.currentTextChanged.connect(self._mosaic_blend)
-        h.addLabelled("Blend", self.cmb_mblend)
+        settings.addLabelled("Blend", self.cmb_mblend)
         self.chk_rot_track = QCheckBox("Track rotation")
         self.chk_rot_track.toggled.connect(self._mosaic_track_rotation)
-        h.addWidget(self.chk_rot_track)
+        settings.addWidget(self.chk_rot_track)
         self.chk_mosaic_rgb = QCheckBox("Colour mosaic")
         self.chk_mosaic_rgb.toggled.connect(self._mosaic_rgb_mode)
-        h.addWidget(self.chk_mosaic_rgb)
+        settings.addWidget(self.chk_mosaic_rgb)
         self.lbl_hlegend = QLabel()
         self.lbl_hlegend.setObjectName("mono")
-        h.addWidget(self.lbl_hlegend, 1)
-        h2 = FlowBar()  # second bar: actions and status
-        h2.addWidget(self._btn("Export height mosaic", self._export_height_mosaic,
-                               "Stitched height mosaic as a Gwyddion .gsf"))
+        h.addWidget(disclosure("Mosaic tools", options))
         self.btn_mosaic_inset = self._btn("Add inset (current view)", self._mosaic_add_inset,
                                           "Pin the current live view as a mosaic inset: a second objective "
                                           "mapping the same area at higher magnification")
-        h2.addWidget(self.btn_mosaic_inset)
+        settings.addWidget(self.btn_mosaic_inset)
         self.chk_keep_insets = QCheckBox("Keep insets on reset")
         self.chk_keep_insets.setChecked(True)
-        h2.addWidget(self.chk_keep_insets)
-        h2.addWidget(self._btn("Reset mosaic  (R)", self._reset_mosaic, "Start a new mosaic"))
+        settings.addWidget(self.chk_keep_insets)
+        settings.addWidget(self._btn("Export height mosaic…", self._export_height_mosaic,
+                                     "Save the stitched height mosaic as a Gwyddion .gsf file"))
+        settings.addWidget(self._btn("Reset mosaic", self._reset_mosaic, "Start a new mosaic (R)"))
+        options.setLayout(settings.layout())
         self.lbl_mosaic = QLabel()
         self.lbl_mosaic.setObjectName("muted")
-        h2.addWidget(self.lbl_mosaic, 1)
-        v = QVBoxLayout()
-        v.addLayout(h.layout())
-        v.addLayout(h2.layout())
+        v = h.layout()
+        v.addWidget(options)
+        v.addWidget(self.lbl_hlegend)
+        v.addWidget(self.lbl_mosaic)
         return v
 
     def _edf_bar(self):
@@ -730,10 +733,14 @@ class MainWindow(QMainWindow):
     def _height_bar(self):
         h = FlowBar()
         self.cmb_height = QComboBox()
-        self.cmb_height.addItems(["Height (form removed, S/L filtered)", "Height (raw fit)", "Confidence"])
+        self.cmb_height.addItems(["Filtered height", "Unfiltered height", "Confidence"])
+        self.cmb_height.setAccessibleName("Displayed layer")
+        self.cmb_height.setToolTip("Filtered height uses the selected form removal and S/L filters. "
+                                   "Unfiltered height shows the measured surface before those steps.")
         self.cmb_height.currentIndexChanged.connect(self._show_result)
         h.addWidget(self.cmb_height)
         self.cmb_hist = QComboBox()
+        self.cmb_hist.setAccessibleName("Result history")
         self.cmb_hist.setToolTip("Every height map of this session (most recent first)")
         self.cmb_hist.currentIndexChanged.connect(self._pick_history)
         h.addWidget(self.cmb_hist)
@@ -743,23 +750,27 @@ class MainWindow(QMainWindow):
         h.addWidget(self.chk_lock)
         self.lbl_height = QLabel()
         self.lbl_height.setObjectName("muted")
-        h.addWidget(self.lbl_height, 1)
+        self.lbl_height.setWordWrap(True)
+        tools = FlowWidget()
+        toggle = disclosure("Height tools", tools)
+        toggle.toggled.connect(lambda opened: None if opened else self._disarm_tools())
+        h.addWidget(toggle)
         self.btn_level3 = QPushButton("Level: pick 3 points")
         self.btn_level3.setCheckable(True)
         self.btn_level3.setToolTip("Click 3 points on the height map; the measured height is levelled through them "
                                    "and every layer and parameter is recomputed")
         self.btn_level3.toggled.connect(self._level_mode)
-        h.addWidget(self.btn_level3)
+        tools.addWidget(self.btn_level3)
         self.btn_mask = QPushButton("Exclude ROI")
         self.btn_mask.setToolTip("First press shows the pink rectangle to place; the next press excludes its pixels "
                                  "from the measured height and recomputes every parameter")
         self.btn_mask.clicked.connect(lambda: self._tool_pressed("mask"))
-        h.addWidget(self.btn_mask)
+        tools.addWidget(self.btn_mask)
         self.btn_step = QPushButton("Step height A→B")
         self.btn_step.setToolTip("First press shows the two orange rectangles to place on the two terraces; the next "
                                  "press measures the step between them (common-tilt removed)")
         self.btn_step.clicked.connect(lambda: self._tool_pressed("step"))
-        h.addWidget(self.btn_step)
+        tools.addWidget(self.btn_step)
         self.btn_tool_cancel = QPushButton("Cancel tool")
         self.btn_tool_cancel.clicked.connect(self._disarm_tools)
         self.btn_tool_cancel.hide()
@@ -768,13 +779,16 @@ class MainWindow(QMainWindow):
         self.btn_tools_reset.setToolTip("Restore the reconstructed height (undo levelling and exclusions)")
         self.btn_tools_reset.setEnabled(False)
         self.btn_tools_reset.clicked.connect(self._reset_height_tools)
-        h.addWidget(self.btn_tools_reset)
+        tools.addWidget(self.btn_tools_reset)
         self.chk_topo_grains = QCheckBox("Feature parameters")
         self.chk_topo_grains.setToolTip("Compute Spd, Spc, S5p, S5v, S10z and the topographic hills (Wolf-pruned peaks, "
                                         "5 % of Sz) of the filtered surface; takes seconds per megapixel")
         self.chk_topo_grains.toggled.connect(self._show_result)
-        h.addWidget(self.chk_topo_grains)
-        return h.layout()
+        tools.addWidget(self.chk_topo_grains)
+        layout = h.layout()
+        layout.addWidget(tools)
+        layout.addWidget(self.lbl_height)
+        return layout
 
     def _build_3d(self):
         lay = QVBoxLayout(self.tab3d)
@@ -825,24 +839,29 @@ class MainWindow(QMainWindow):
         self.cmb_cmap.addItems(["viridis", "cividis", "inferno", "plasma", "magma", "turbo"])
         self.cmb_cmap.currentIndexChanged.connect(self._update_3d)
         bar.addLabelled("Colour map", self.cmb_cmap)
+        options = QWidget()
+        settings = FlowBar()
+        bar.addWidget(disclosure("Reconstruction settings", options))
         self.cmb_3d_backend = QComboBox()
         self.cmb_3d_backend.addItems(["CPU", "OpenCL"])
         self.cmb_3d_backend.currentTextChanged.connect(lambda t: setattr(self.zst, "backend", t.lower()))
-        bar.addLabelled("Backend", self.cmb_3d_backend)
+        settings.addLabelled("Backend", self.cmb_3d_backend)
         self.chk_3d_breathing = QCheckBox("Correct focus breathing (experimental)")
         self.chk_3d_breathing.setToolTip("Estimates the magnification change with focus from the frame pairs and folds it "
                                          "into the frame alignment. Experimental: it improves the lateral alignment, but "
                                          "did not change the simulated height error measurably.")
         self.chk_3d_breathing.toggled.connect(lambda on: setattr(self.zst, "correct_breathing", on))
-        bar.addWidget(self.chk_3d_breathing)
+        settings.addWidget(self.chk_3d_breathing)
         self.chk_3d_tiling = QCheckBox("Strip-wise reconstruction")
         self.chk_3d_tiling.setToolTip("Reconstruct in horizontal strips when the whole stack would not fit in free "
                                       "memory: bounds peak memory, gives the same result.")
         self.chk_3d_tiling.setChecked(True)
         self.chk_3d_tiling.toggled.connect(lambda on: setattr(self.zst, "allow_tiling", on))
-        bar.addWidget(self.chk_3d_tiling)
+        settings.addWidget(self.chk_3d_tiling)
+        options.setLayout(settings.layout())
         bar.addWidget(self.lbl_3d, 1)
         lay.addLayout(bar.layout())
+        lay.addWidget(options)
 
 
     def _check_gl(self):
@@ -861,7 +880,6 @@ class MainWindow(QMainWindow):
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
                          | QDockWidget.DockWidgetClosable)
         self.dock_left = dock
-        dock.visibilityChanged.connect(lambda vis: self.btn_left.setChecked(vis))
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(8, 8, 8, 8)
@@ -875,6 +893,8 @@ class MainWindow(QMainWindow):
             b.setFocusPolicy(Qt.TabFocus)
             b.clicked.connect(lambda _=False, k=i: self._open_step(k))
             chip = Chip("", "neutral")
+            chip.setObjectName("stepStatus")
+            chip.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             chip.setFixedWidth(96)
             row.addWidget(b, 1)
             row.addWidget(chip)
@@ -909,11 +929,29 @@ class MainWindow(QMainWindow):
     def _fit_left_dock(self):
         """The pages scroll vertically only, so the panel must be at least as wide as the widest page; otherwise its
         right part is cut off under the middle panel (seen on the Camera page: 369 px of content in 344 px). Run after
-        building and after every theme change, since the style sheet changes fonts and padding."""
+        building, after every theme change (the style sheet changes fonts and padding) and once the window is shown.
+
+        The chrome between the dock's edge and a page's viewport is measured on the shown window: dock width minus the
+        visible page's viewport width, plus the scroll bar when it is not showing. Before the window is shown it is
+        estimated from style metrics; that estimate fell short by 1 px on Linux and by 6 px on macOS
+        (tests/test_gui_layout.py)."""
+        for i in range(self.stack.count()):  # a page not shown yet is not polished: its style-sheet fonts and padding
+            page = self.stack.widget(i).widget()  # would be missing from its size hint (Inspect: 271 px, 290 shown)
+            page.ensurePolished()
+            if page.layout() is not None:
+                page.layout().activate()
         need = max(self.stack.widget(i).widget().minimumSizeHint().width() for i in range(self.stack.count()))
+        sc = self.stack.currentWidget()
         sb = self.style().pixelMetric(QStyle.PM_ScrollBarExtent)
-        m = self.dock_left.widget().layout().contentsMargins()
-        self.dock_left.setMinimumWidth(max(300, need + sb + m.left() + m.right() + 4))
+        if self.dock_left.isVisible() and sc is not None and sc.viewport().width() > 0:
+            chrome = self.dock_left.width() - sc.viewport().width()
+            if not sc.verticalScrollBar().isVisible():
+                chrome += max(sb, sc.verticalScrollBar().sizeHint().width())
+        else:
+            m = self.dock_left.widget().layout().contentsMargins()
+            chrome = (sb + m.left() + m.right() + 2 * self.stack.widget(0).frameWidth()
+                      + 2 * self.style().pixelMetric(QStyle.PM_DockWidgetFrameWidth) + 4)
+        self.dock_left.setMinimumWidth(max(300, need + chrome))
 
     def _open_step(self, k: int):
         for i, b in enumerate(self.step_btns):
@@ -928,11 +966,21 @@ class MainWindow(QMainWindow):
     def _page_camera(self):
         self.cmb_source = QComboBox()
         self.cmb_source.currentIndexChanged.connect(self._on_source)
+        source_label = QLabel("&Source")
+        source_label.setBuddy(self.cmb_source)
         self.cmb_res = QComboBox()
         # Filled per camera in _on_source with the sizes that camera offers (camera.camera_modes); a lateral
         # calibration applies only to the camera mode it was made in (LateralCalibration.covers).
-        self.cmb_res.setToolTip("Capture size. Full resolution is used for Z-stacks; live analysis uses a 640 px preview")
+        self.cmb_res.setToolTip("Z-stacks use the full capture size. Live analysis uses a preview. "
+                                "Changing the camera mode can change which lateral calibration applies.")
         self.cmb_res.currentIndexChanged.connect(self._on_resolution)
+        self.camera_mode = QWidget()
+        mode = QHBoxLayout(self.camera_mode)
+        mode.setContentsMargins(0, 0, 0, 0)
+        mode_label = QLabel("Capture si&ze")
+        mode_label.setBuddy(self.cmb_res)
+        mode.addWidget(mode_label)
+        mode.addWidget(self.cmb_res, 1)
         self.chk_autoexp = QCheckBox("Automatic exposure")
 
         self.sl_exp = QSlider(Qt.Horizontal)
@@ -988,12 +1036,12 @@ class MainWindow(QMainWindow):
         rot.addWidget(self.btn_rot_measure, 1, 0, 1, 2)
         rot.setColumnStretch(1, 1)
         demo = QGridLayout()
-        demo.addWidget(self._btn("Pan around", lambda: self._demo("pan"), "Simulator: move the stage in a loop"), 0, 0)
-        demo.addWidget(self._btn("Focus sweep", lambda: self._demo("sweep"), "Simulator: hand-like focus sweep"), 0, 1)
+        demo.addWidget(self._btn("Run focus sweep", lambda: self._demo("sweep"),
+                                 "Sweep through focus as you would with the fine-focus knob", primary=True), 0, 0, 1, 2)
+        demo.addWidget(self._btn("Pan around", lambda: self._demo("pan"), "Move the stage in a loop"), 1, 0)
         demo.addWidget(self._btn("Sweep + reversal", lambda: self._demo("rev"),
-                                 "Simulator: sweep that turns back through focus"), 1, 0, 1, 2)
-        self.demo_box = section("Demo (simulator only)", demo,
-                                hint="Synthetic specimen. Its heights are simulation truth and are labelled SIMULATED.")
+                                 "Sweep through focus, then reverse direction"), 1, 1)
+        self.demo_box = section("Simulator demo", demo, hint="Demo heights are labelled SIMULATED.")
         drv_row = QHBoxLayout()
         drv_row.addWidget(QLabel("Stage driver"))
         self.cmb_stg = QComboBox()
@@ -1073,10 +1121,20 @@ class MainWindow(QMainWindow):
                                         "Click, hold still, then pan fast and stop, several times, in X and in Y: "
                                         "the readout time is measured and fast-pan frames are straightened before "
                                         "stitching the mosaic.")
-        return section("1. Camera", self.cmb_source, self.cmb_res, self.chk_autoexp, exp, rot, self.chk_linear,
-                       self.btn_measure_resp, self.btn_measure_ro, self.lbl_readback, self.demo_box, self.stage_box,
-                       hint="Pick the microscope camera. Exposure is locked and in-camera sharpening is switched off, "
-                            "because both would corrupt focus measurements.")
+        advanced = QWidget()
+        options = QVBoxLayout(advanced)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.addWidget(self.chk_autoexp)
+        options.addLayout(exp)
+        options.addWidget(self.chk_linear)
+        options.addWidget(self.btn_measure_resp)
+        options.addWidget(self.btn_measure_ro)
+        options.addLayout(rot)
+        options.addWidget(self.stage_box)
+        toggle = disclosure("Advanced camera settings", advanced)
+        toggle.toggled.connect(self._fit_left_dock)
+        return section("1. Camera", source_label, self.cmb_source, self.demo_box, self.camera_mode,
+                       self.lbl_readback, toggle, advanced)
 
     def _stage_driver_changed(self, text: str):
         grbl = text.startswith("GRBL")
@@ -1372,13 +1430,13 @@ class MainWindow(QMainWindow):
         self.cmb_override.addItems([o.value for o in Override])
         self.cmb_override.setToolTip("Auto: motion is detected from the video. The others force a mode.")
         self.cmb_override.currentTextChanged.connect(self._on_override_changed)
-        self.btn_manual = self._btn("Start Z capture  (Space)", self._toggle_manual, "Capture a focus sweep manually")
         self.btn_repeat = self._btn("Repeat sweep here", self._arm_repeat,
                                     "Repeat a sweep at the same spot to measure repeatability (σ_inst)")
+        sr = self._super_resolution_controls()
         self.btn_stack = self._btn("Stack still frames", self._run_stack,
                                    "Align the last still frames and merge them, rejecting outliers: lower noise on "
-                                   "the camera's own pixel grid. With 'Deconvolve' on (SR strip), Richardson-Lucy "
-                                   "sharpening up to the optics' resolution follows.")
+                                   "the camera's own pixel grid. With 'Apply deconvolution' on (Super-resolution "
+                                   "section), Richardson-Lucy sharpening up to the optics' resolution follows.")
         self.btn_edge = self._btn("Measure sharpness from an edge", self._measure_edge,
                                   "Put one straight, sharp edge (razor blade, a stage-micrometer line) across the "
                                   "middle of the view, a few degrees off vertical or horizontal, in focus and still: "
@@ -1392,9 +1450,6 @@ class MainWindow(QMainWindow):
                                           "Save the shown still image (stack / super-resolution): 32-bit float TIFF "
                                           "of the luma, 16-bit RGB TIFF of the colour when there is one, and "
                                           "provenance JSON")
-        self.btn_sr = self._btn("Super-resolve current view (experimental)", self._run_sr,
-                                "Drizzle + Richardson-Lucy on the last still frames, 512×512 centre crop. Gains only "
-                                "where the camera undersamples the optics (low magnification).")
         self.cmb_measure = QComboBox()
         self.cmb_measure.addItems(MEASURES)
         self.cmb_measure.setToolTip("Focus measure for shape from focus. DoG band-pass is the most robust default.")
@@ -1427,8 +1482,9 @@ class MainWindow(QMainWindow):
         f.addRow("S-filter λs", self.sp_ls)
         f.addRow("L-filter λc", self.sp_lc)
         self.btn_recompute = self._btn("Recompute metrology", self._recompute)
-        return section("6. Inspect", f, self.btn_manual, self.btn_repeat, self.btn_recompute, self.btn_stack,
-                       self.btn_sr, self.btn_edge, self.btn_hdr, self.btn_export_still,
+        return section("6. Inspect", f, self.btn_repeat, self.btn_recompute, self.btn_stack, self.btn_edge,
+                       self.btn_hdr, self.btn_export_still,
+                       disclosure("Super-resolution (experimental)", sr), sr,
                        hint="Move X-Y to grow the mosaic. Turn the fine focus slowly through the surface to build a "
                             "height map; it is reconstructed automatically when the focus stops.")
 
@@ -1439,7 +1495,6 @@ class MainWindow(QMainWindow):
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
                          | QDockWidget.DockWidgetClosable)
         self.dock_right = dock
-        dock.visibilityChanged.connect(lambda vis: self.btn_right.setChecked(vis))
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(8, 8, 8, 8)
@@ -1458,11 +1513,14 @@ class MainWindow(QMainWindow):
         self.prog = QProgressBar()
         self.prog.setRange(0, 1000)
         self.prog.setValue(0)
-        self.btn_cancel = self._btn("Cancel", self._cancel)
-        self.btn_cancel.setEnabled(False)
-        pr = QHBoxLayout()
+        self.btn_cancel = self._btn("Cancel", self._cancel, "Cancel the current reconstruction or metrology job")
+        self.progress_row = QWidget()
+        pr = QHBoxLayout(self.progress_row)
+        pr.setContentsMargins(0, 0, 0, 0)
         pr.addWidget(self.prog, 1)
         pr.addWidget(self.btn_cancel)
+        self.centralWidget().layout().addWidget(self.progress_row)
+        self.progress_row.hide()
         self.chk_autorec = QCheckBox("Reconstruct sweeps automatically")
         self.chk_autorec.setToolTip("Off: focus sweeps are only kept; press 'Reconstruct last sweep' to build a map")
         self.chk_autorec.setChecked(self.settings.value("auto_reconstruct", True, type=bool))
@@ -1473,28 +1531,22 @@ class MainWindow(QMainWindow):
         pr2 = QVBoxLayout()  # two rows: the telemetry dock is narrow
         pr2.addWidget(self.chk_autorec)
         pr2.addWidget(self.btn_lastsweep)
-        self.lbl_job = QLabel("Idle.")
+        self.lbl_job = QLabel()
         self.lbl_job.setObjectName("muted")
         self.lbl_job.setWordWrap(True)
-        ex = QGridLayout()
-        ex.addWidget(self._btn(".gsf", self._export_gsf, "Height map in SI units for Gwyddion"), 0, 0)
-        ex.addWidget(self._btn("TIFF", self._export_tiff, "32-bit float height map with resolution tags"), 0, 1)
-        ex.addWidget(self._btn("STL", self._export_stl, "Binary STL surface mesh in µm"), 0, 2)
-        ex.addWidget(self._btn("Report", self._export_report, "JSON + CSV + PNG bundle  (Ctrl+E)"), 1, 0)
-        ex.addWidget(self._btn("Save", self._save_session, "Save the session  (Ctrl+S)"), 1, 1)
-        ex.addWidget(self._btn("Open", self._load_session, "Open a saved session  (Ctrl+O)"), 1, 2)
         self.diag = QPlainTextEdit()
         self.diag.setReadOnly(True)
         self.diag.setMaximumHeight(200)
-        self.btn_diag = QPushButton("Diagnostics ▾")
-        self.btn_diag.setCheckable(True)
-        self.btn_diag.setChecked(False)
-        self.btn_diag.setFocusPolicy(Qt.TabFocus)
-        self.btn_diag.toggled.connect(lambda c: (self.diag.setVisible(c),
-                                                 self.btn_diag.setText("Diagnostics ▴" if c else "Diagnostics ▾")))
-        self.diag.hide()
-        for x in (section("Sharpness", self.spark), section("Focus sweep coverage", self.coverage), self.lbl_motion,
-                  section("Reconstruction", pr, pr2, self.lbl_job), section("Export", ex), self.btn_diag, self.diag):
+        diagnostics = QWidget()
+        details = QVBoxLayout(diagnostics)
+        details.setContentsMargins(0, 0, 0, 0)
+        for item in (self.lbl_motion, self.chip_fps, self.diag):
+            details.addWidget(item)
+        self.btn_diag = disclosure("Diagnostics", diagnostics)
+        self.coverage_group = section("Focus sweep coverage", self.coverage)
+        self.coverage_group.hide()
+        for x in (section("Sharpness", self.spark), self.coverage_group,
+                  section("Reconstruction", pr2, self.lbl_job), self.btn_diag, diagnostics):
             lay.addWidget(x) if isinstance(x, QWidget) else lay.addLayout(x)
         lay.addStretch(1)
         sc = QScrollArea()
@@ -1506,10 +1558,30 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
 
     # ================================================================== theme & shortcuts
+    def _build_menus(self):
+        file = self.menuBar().addMenu("&File")
+        file.addAction("&Open session…", QKeySequence.Open, self._load_session)
+        file.addAction("&Save session…", QKeySequence.Save, self._save_session)
+        file.addSeparator()
+        export_menu = file.addMenu("&Export")
+        export_menu.addAction("Gwyddion height map (.gsf)…", self._export_gsf)
+        export_menu.addAction("TIFF height map…", self._export_tiff)
+        export_menu.addAction("STL surface mesh…", self._export_stl)
+        export_menu.addSeparator()
+        export_menu.addAction("Report bundle…", QKeySequence("Ctrl+E"), self._export_report)
+
+        view = self.menuBar().addMenu("&View")
+        view.addAction(self.dock_left.toggleViewAction())
+        view.addAction(self.dock_right.toggleViewAction())
+        view.addAction("Reset panel layout", self._reset_layout)
+        view.addSeparator()
+        self.dark_theme_action = view.addAction("Dark theme", self._toggle_theme)
+        self.dark_theme_action.setCheckable(True)
+
     def _apply_theme(self):
         t = self.t = DARK if self.dark else LIGHT
         QApplication.instance().setStyleSheet(stylesheet(t))
-        self.btn_theme.setText("Light theme" if self.dark else "Dark theme")
+        self.dark_theme_action.setChecked(self.dark)
         if hasattr(self, "dock_left"):
             QTimer.singleShot(0, self, self._fit_left_dock)  # after the new style sheet has re-polished the pages
         for c in (self.chip_rec, self.chip_state, self.chip_xy, self.chip_z, self.chip_rad, self.chip_src, self.chip_fps, self.chip_sat,
@@ -1554,12 +1626,17 @@ class MainWindow(QMainWindow):
 
         for i in range(objlib.KEYED):  # keys follow the objective list, whatever it holds
             add(str(i + 1), lambda i=i: self._select_objective_index(i))
-        add(Qt.Key_Space, self._toggle_manual)
         add("R", self._reset_mosaic)
-        add("Ctrl+S", self._save_session)
-        add("Ctrl+O", self._load_session)
-        add("Ctrl+E", self._export_report)
         add("F1", lambda: self.tabs.setCurrentIndex(5))
+
+    def keyPressEvent(self, event):
+        # Focused controls get Space first (checkboxes, disclosures, text entry).
+        if event.key() == Qt.Key_Space and event.modifiers() == Qt.NoModifier and not self._typing():
+            if not event.isAutoRepeat():
+                self._toggle_manual()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
     @staticmethod
     def _typing() -> bool:
@@ -1619,6 +1696,7 @@ class MainWindow(QMainWindow):
             self.source = CameraSource(info, w, h, 25)
         self.source.start()
         self.engine.set_source(self.source)
+        self.coverage_group.hide()
         if isinstance(self.stage_driver, SimulatedStageDriver) and self.stage_driver.sim_source is not self.sim_source:
             self._stage_disconnect()  # the simulated stage moves the simulator it was created for
         if self.stage_driver is None:  # offer the simulated stage with the simulator, no stage with a camera
@@ -1639,8 +1717,13 @@ class MainWindow(QMainWindow):
                 self.lbl_exp.setText(f"{self.sl_exp.value() / 10:.1f} ms")
         self.btn_autoexp_once.setEnabled(isinstance(self.source, CameraSource))
         self.demo_box.setVisible(self.sim_source is not None)
-        self.cmb_res.setVisible(isinstance(self.source, CameraSource))  # a capture size means nothing to a replay
+        self.camera_mode.setVisible(isinstance(self.source, CameraSource))  # only a physical camera has selectable modes
         self.replay_widget.setVisible(isinstance(self.source, ReplaySource))
+        self.btn_rec.setVisible(isinstance(self.source, CameraSource))
+        self.btn_rec.blockSignals(True)
+        self.btn_rec.setChecked(False)
+        self.btn_rec.blockSignals(False)
+        self.btn_rec.setText("Record raw stream")
         if isinstance(self.source, ReplaySource):
             self.replay_seek.setRange(0, max(0, self.source.total_frames - 1))
             self._replay_shown_pos = None  # a new player: the slider follows it from its first frame
@@ -1651,6 +1734,8 @@ class MainWindow(QMainWindow):
                 self.source.set_speed(float(self.cmb_replay_speed.currentText().replace("×", "")))
             self._replay_sync_button()
         self._apply_exposure()
+        if not isinstance(self.source, CameraSource):
+            self._show_readback()
         QTimer.singleShot(1500, self, self._show_readback)
         self._refresh_checklist()
 
@@ -1979,7 +2064,13 @@ class MainWindow(QMainWindow):
             self.lbl_readback.setText("Device reports: " + ", ".join(f"{k}={v}" for k, v in rb.items()) + err)
         else:
             self._readback_seq = None
-            self.lbl_readback.setText("Simulator: 640×360, randomised noise, MJPEG, tremor and focus breathing.")
+            if isinstance(self.source, ReplaySource):
+                self.lbl_readback.setText("Recording playback. Transport controls are in Live.")
+            elif self.sim_source is not None:
+                width, height = self.sim_source.size
+                self.lbl_readback.setText(f"Simulator output {width}×{height}")
+            else:
+                self.lbl_readback.clear()
 
     def _refresh_readback(self):
         """Show the device's answer as soon as the capture thread has applied a control request."""
@@ -2034,7 +2125,7 @@ class MainWindow(QMainWindow):
     def _on_override_changed(self, text: str):
         mode = Override(text)
         self.engine.set_override(mode)
-        self.btn_manual.setText("Finish Z capture  (Space)" if mode == Override.Z else "Start Z capture  (Space)")
+        self.btn_manual.setText("Finish Z capture" if mode == Override.Z else "Start Z capture")
 
     def _toggle_manual(self):
         if self.engine.sm.override == Override.Z:
@@ -2063,11 +2154,11 @@ class MainWindow(QMainWindow):
                 return
             self.rec_folder = folder
             self._rec_err_shown = None
-            self.btn_rec.setText("■ Stop recording")
+            self.btn_rec.setText("Stop recording")
             self.notify(f"Recording to {folder}")
         else:
             n = self.source.stop_recording()
-            self.btn_rec.setText("● Record raw stream")
+            self.btn_rec.setText("Record raw stream")
             mode = (getattr(self.source, "readback", {}) or {}).get("delivery", "")
             err = getattr(self.source, "rec_error", None)
             if err:
@@ -2302,13 +2393,15 @@ class MainWindow(QMainWindow):
         fh, fw = (live.frame_shape[0], live.frame_shape[1]) if live.frame_shape[0] else (None, 1920)
         lat_status = c.lateral_status_for(fw, fh)  # CALIBRATED only where it covers the current camera mode
         lat_ok = lat_status is CalStatus.CALIBRATED
+        replay = isinstance(self.source, ReplaySource)
+        source_status = ("Live", "success") if cam_ok else ("No frames", "danger")
         states = [
-            ("Simulator" if sim else ("Live" if cam_ok else "No frames"), "info" if sim else ("success" if cam_ok else "danger")),
+            ("Simulator", "info") if sim else ("Replay", "info") if replay else source_status,
             (f"{self.obj.magnification:g}×", "success"),
-            ("Done" if rad else ("Partial" if rkey in c.darks or rkey in c.flats else "Optional"),
-             "success" if rad else "warning"),
-            ("Calibrated" if lat_ok else "Nominal", "success" if lat_ok else "warning"),
-            ("Estimate" if c.z_um_per_frame else "Frames", "warning"),
+            ("Done", "success") if rad else (("Partial", "warning") if rkey in c.darks or rkey in c.flats
+                                             else ("Optional", "neutral")),
+            ("Simulated", "info") if sim else ("Calibrated" if lat_ok else "Nominal", "success" if lat_ok else "warning"),
+            ("Simulated", "info") if sim else ("Estimate" if c.z_um_per_frame else "Frames", "warning"),
             ("Ready" if cam_ok else "Waiting", "success" if cam_ok else "neutral"),
         ]
         for chip, (txt, kind) in zip(self.step_chips, states):
@@ -2316,13 +2409,14 @@ class MainWindow(QMainWindow):
         nxt = next((i for i, (_, k) in enumerate(states) if k in ("danger",)), None)
         for i, b in enumerate(self.step_btns):
             b.setToolTip("Next step" if i == nxt else "")
-        um_full = c.um_per_px(fw, self.obj, fh) * fw / 1920.0  # per pixel at 1920 px width, for this camera mode
+        um_capture = c.um_per_px(fw, self.obj, fh)
+        um_full = um_capture * fw / 1920.0
         mode_note = ""
         if c.lateral_um_per_px_full and not lat_ok:
             mode_note = (f"Not calibrated for this camera mode ({fw}x{fh}): the calibration was measured at "
                          f"{c.lateral_frame[0]}x{c.lateral_frame[1]}, a different aspect ratio. The nominal scale "
                          "is used; calibrate again in this mode.")
-        self.chip_xy.set(f"XY {'CAL' if lat_ok else 'NOMINAL'} {um_full:.3f} µm/px",
+        self.chip_xy.set(f"XY {'CAL' if lat_ok else 'NOMINAL'} {um_capture:.3f} µm/px" if fh else "XY awaiting frame",
                          "success" if lat_ok else "warning",
                          mode_note or c.lateral_source
                          or "Nameplate optics only; calibrate with a stage micrometer (step 4)")
@@ -2331,7 +2425,13 @@ class MainWindow(QMainWindow):
                                     "each sweep's travel for CALIBRATED heights") if c.z_um_per_frame
                         else "New hand sweeps: relative focus progression in camera frames")
         self.chip_rad.set("DARK/FLAT ✓" if rad else "DARK/FLAT —", "success" if rad else "neutral")
-        self.chip_src.set("SIMULATOR" if sim else "CAMERA", "info" if sim else "success")
+        # Camera calibration belongs to the real objective. The synthetic specimen has its own known scales.
+        self.chip_xy.setVisible(not sim)
+        self.chip_z.setVisible(not sim)
+        if replay:
+            self.chip_src.set("REPLAY", "info", self.replay)
+        else:
+            self.chip_src.set("SIMULATOR" if sim else "CAMERA", "info" if sim else "success", "")
         o = self.obj
         self.lbl_optics.setText(
             (f"{o.maker} {o.series}".strip() + "\n" if o.maker or o.series else "")
@@ -2403,10 +2503,12 @@ class MainWindow(QMainWindow):
         self.p_live.set_overlay(ov)
         if s.coverage is not None:
             self.coverage.set_image(np.log1p(s.coverage), um_prev)
+            self.coverage_group.show()
         self._update_guide(s)
-        kinds = {State.DWELL: "success", State.PAN: "info", State.Z_SWEEP: "warning", State.OBJECTIVE_CHANGE: "danger"}
-        label = s.state.value + (f"  {s.sweep_frames} frames" if s.state == State.Z_SWEEP else "")
-        self.chip_state.set(label, kinds[s.state])
+        motion = {State.DWELL: ("Still", "success"), State.PAN: ("Panning", "info"),
+                  State.Z_SWEEP: (f"Sweep · {s.sweep_frames} frames", "warning"),
+                  State.OBJECTIVE_CHANGE: ("View changed", "danger")}
+        self.chip_state.set(*motion[s.state])
         self.chip_fps.set(f"{s.fps_in:.1f} fps in · {s.fps_proc:.1f} processed", "neutral")
         self.chip_sat.setVisible(s.saturation > 0.01)
         item = self.source.latest() if self.source is not None else None
@@ -2429,7 +2531,7 @@ class MainWindow(QMainWindow):
             self._rec_err_shown = rec_err
             self.btn_rec.blockSignals(True)
             self.btn_rec.setChecked(False)
-            self.btn_rec.setText("● Record raw stream")
+            self.btn_rec.setText("Record raw stream")
             self.btn_rec.blockSignals(False)
             self.notify(f"Recording stopped: {rec_err}", "danger")
         if s.engine_error and s.engine_error != getattr(self, "_eng_err_shown", None):
@@ -2623,9 +2725,12 @@ class MainWindow(QMainWindow):
             txt = (f"<b>That focus movement was not used</b> (only {self.last_ignored:.0%} of the field went sharp and "
                    "blurry again). For a height map: start blurry, turn slowly through sharp, stop when blurry again.")
         elif self.result is None:
-            txt = ("<b>Next: a height map.</b> Keep the stage still. Turn the fine focus until the image is blurry, then "
-                   "turn slowly the other way — through sharp — until it is blurry again, and stop.  "
-                   "<b>Or a mosaic:</b> focus, then move the X-Y stage slowly.")
+            if self.sim_source is not None:
+                txt = ("<b>Try a focus sweep.</b> Choose Run focus sweep in the Camera step to build your first "
+                       "simulated height map.")
+            else:
+                txt = ("<b>Capture a height map.</b> Keep the stage still and turn the fine focus slowly from blurry "
+                       "through sharp to blurry again.")
         else:
             r = self.result
             nxt = (" State this sweep's knob travel and direction (Set Z…) for signed µm."
@@ -2675,18 +2780,20 @@ class MainWindow(QMainWindow):
         self.jobs.append(job)
         if main:
             self.job = job
-            self.btn_cancel.setEnabled(True)
-            job.finished.connect(lambda: self.btn_cancel.setEnabled(False))
+            self._on_progress(job, 0, "Starting…")
         job.start()
         return True
 
     def _job_finished(self, job: Job):
-        """A job's thread has ended: forget it and, once every queued signal has been delivered, disconnect its
-        signals. Their slots (lambdas) capture the window, and a connection held on the C++ side is invisible to
-        Python's garbage collector: every finished job kept its window, engine and results alive (100-380 MB per
-        closed window in the test suite)."""
+        """A job's thread has ended: forget it, hide its progress row if it was the one shown, and, once every
+        queued signal has been delivered, disconnect its signals. Their slots (lambdas) capture the window, and a
+        connection held on the C++ side is invisible to Python's garbage collector: every finished job kept its
+        window, engine and results alive (100-380 MB per closed window in the test suite)."""
         if job in self.jobs:
             self.jobs.remove(job)
+        if job is self.progress_job:
+            self.progress_job = None
+            self.progress_row.hide()
         QTimer.singleShot(0, self, lambda: _disconnect_job(job))
 
     def _reconstruct(self, cap: SweepCapture, force: bool = False):
@@ -2742,7 +2849,12 @@ class MainWindow(QMainWindow):
     def _on_progress(self, job, f, msg):
         if job is not self.job and self.job is not None and self.job.isRunning():
             return
+        self.progress_job = job
+        self.prog.setFormat(f"{job.label}  %p%")
         self.prog.setValue(int(f * 1000))
+        self.btn_cancel.setEnabled(job is self.job)
+        self.btn_cancel.setVisible(job is self.job)
+        self.progress_row.show()
         self.lbl_job.setText(f"{job.label}: {msg}")
 
     def _on_failed(self, job, msg):
@@ -2998,6 +3110,8 @@ class MainWindow(QMainWindow):
     def _show_result(self):
         r = self.result
         self._update_card()
+        for widget in (self.height_controls, self.prof_plot, self.prof_label):
+            widget.setVisible(r is not None)
         if self.cmb_edf.currentIndex() == 1 and self.sr_result is not None:
             sr = self.sr_result
             if sr.get("colour") is not None and self.chk_rgb.isChecked():
@@ -3057,6 +3171,9 @@ class MainWindow(QMainWindow):
                 self._locked_levels = lk
             levels = lk[1]
         self.p_height.bar.setColorMap(pg.colormap.get("cividis" if mode == 2 else "viridis"))
+        legend = self.p_height.bar.getAxis("left")
+        legend.enableAutoSIPrefix(False)
+        legend.setLabel("confidence" if mode == 2 else "height", units=unit)
         self.p_height.set_image(data, um, levels=levels, unit=unit)
         self.p_height.extra = r["confidence"]
         if not self.prof_roi.isVisible():
@@ -3855,6 +3972,11 @@ class MainWindow(QMainWindow):
                 round((p.x() + s.x()) / um), round((p.y() + s.y()) / um))
 
     # ================================================================== shutdown
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        # the dock's chrome can be measured once it is laid out on screen (_fit_left_dock)
+        QTimer.singleShot(0, self, self._fit_left_dock)
+
     def closeEvent(self, ev):
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("state", self.saveState())

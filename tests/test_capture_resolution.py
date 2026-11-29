@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pyqtgraph as pg
 import pytest
 from PySide6.QtCore import QStandardPaths
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QToolButton
 
 from microtopos import camera
 from microtopos.camera import CameraInfo, CameraSource
@@ -186,6 +186,9 @@ def test_camera_page_fits_without_scrolling_when_no_stage_is_used(camera_window_
     assert w.cmb_stg.currentText() == "None" and not w.stage_details.isVisible()
     sc = w.stack.widget(0)  # the Camera page's scroll area
     assert sc.verticalScrollBar().maximum() == 0, (sc.widget().sizeHint().height(), sc.viewport().height())
+    assert not w.cmb_stg.isVisible()
+    next(b for b in sc.findChildren(QToolButton) if b.text() == "Advanced camera settings").click()
+    assert w.cmb_stg.isVisible()
     w.cmb_stg.setCurrentText("GRBL serial port")  # choosing a driver shows the stage controls
     assert w.stage_details.isVisibleTo(w)
 

@@ -7,7 +7,7 @@ Whenever the stage moves, MicroTopos tracks the motion from the video and stitch
 
 [.steps]
 . Focus on the sample and open the *Mosaic* tab.
-. Move the X-Y stage. The header shows `PAN` and the blue box on the mosaic follows the camera.
+. Move the X-Y stage. The header shows *Panning* and the blue box on the mosaic follows the camera.
 . *Pause briefly now and then.* Sharp, still views become keyframes, and motion-blurred frames are only used for tracking. Overlapping keyframes are aligned to each other, and when you come back to an area already mapped, the loop is closed and the whole mosaic is corrected.
 
 image::live-pan.png[Panning: the coach line asks for slow movement with short pauses]
@@ -24,7 +24,7 @@ If the view jumps, such as a quick shove or a big move with the lamp blocked, th
 * If the view cannot be placed for about 40 frames, MicroTopos starts a *separate area* rather than risk a wrong placement corrupting what you have. Areas are not joined automatically (yet), so to keep one mosaic, go back to mapped ground before that happens.
 * *Reset mosaic* (kbd:[R]) starts again from scratch.
 
-A scene that suddenly changes completely, for example when you turn the nosepiece, is detected as `OBJECTIVE_CHANGE`. A banner then asks which objective is now in place.
+A scene that suddenly changes completely, for example when you turn the nosepiece, is detected as *View changed*. A banner then asks which objective is now in place.
 
 == Height maps on the mosaic
 
@@ -36,11 +36,11 @@ Height only:: the stitched height maps alone. Where two maps overlap, they are l
 
 image::tab-mosaic-overlay.png[Image with height overlay: the height map sits exactly where it was measured]
 
-*Export height mosaic* writes the stitched heights as a Gwyddion `.gsf` file, and *Save* (kbd:[Ctrl+S]) stores the image mosaic and height mosaic with the session.
+Under *Mosaic tools*, *Export height mosaic* writes the stitched heights as a Gwyddion `.gsf` file, and menu:File[Save session] (kbd:[Ctrl+S]) stores the image mosaic and height mosaic with the session.
 
 == Rotating the views
 
-On many microscopes the camera is clamped in the eyepiece tube at an angle, so a pure X movement of the stage looks diagonal on screen. Nothing is wrong with the tracking, but it is awkward to work with. Step 1 has a *View rotation* control for this:
+On many microscopes the camera is clamped in the eyepiece tube at an angle, so a pure X movement of the stage looks diagonal on screen. Nothing is wrong with the tracking, but it is awkward to work with. In step 1, expand *Advanced camera settings* to find *View rotation*.
 
 [.steps]
 . Click *Measure from X pan*.

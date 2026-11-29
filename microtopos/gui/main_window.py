@@ -216,7 +216,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         opencv_threads()
         self.settings = app_settings()
-        self.dark = self.settings.value("dark", True, type=bool)
+        self.dark = self.settings.value("dark", False, type=bool)
         self.t = DARK if self.dark else LIGHT
         if data_dir is None:
             data_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation) or Path.home() / ".microtopos")
@@ -404,7 +404,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._wrap(self.p_live, self._live_bar(), self.replay_widget), "Live")
         self.tabs.addTab(self._wrap(self.p_mosaic, self._mosaic_bar()), "Mosaic")
         self.tabs.addTab(self._wrap(self.p_edf, self._edf_bar()), "All-in-focus")
-        self.tabs.addTab(self._wrap(self.p_height, self._height_bar(), self.prof_plot, self.prof_label), "Height")
+        self.height_controls = QWidget()
+        self.height_controls.setLayout(self._height_bar())
+        self.tabs.addTab(self._wrap(self.height_controls, self.p_height, self.prof_plot, self.prof_label), "Height")
+        self.tabs.currentChanged.connect(lambda i: self.btn_view_height.setVisible(i != 3))
         self.tab3d = QWidget()
         self._build_3d()
         self.tabs.addTab(self.tab3d, "3D")
@@ -592,10 +595,14 @@ class MainWindow(QMainWindow):
     def _height_bar(self):
         h = FlowBar()
         self.cmb_height = QComboBox()
-        self.cmb_height.addItems(["Height (form removed, S/L filtered)", "Height (raw fit)", "Confidence"])
+        self.cmb_height.addItems(["Filtered height", "Unfiltered height", "Confidence"])
+        self.cmb_height.setAccessibleName("Displayed layer")
+        self.cmb_height.setToolTip("Filtered height uses the selected form removal and S/L filters. "
+                                   "Unfiltered height shows the measured surface before those steps.")
         self.cmb_height.currentIndexChanged.connect(self._show_result)
         h.addWidget(self.cmb_height)
         self.cmb_hist = QComboBox()
+        self.cmb_hist.setAccessibleName("Result history")
         self.cmb_hist.setToolTip("Every height map of this session (most recent first)")
         self.cmb_hist.currentIndexChanged.connect(self._pick_history)
         h.addWidget(self.cmb_hist)
@@ -605,23 +612,27 @@ class MainWindow(QMainWindow):
         h.addWidget(self.chk_lock)
         self.lbl_height = QLabel()
         self.lbl_height.setObjectName("muted")
-        h.addWidget(self.lbl_height, 1)
+        self.lbl_height.setWordWrap(True)
+        tools = FlowWidget()
+        toggle = disclosure("Height tools", tools)
+        toggle.toggled.connect(lambda opened: None if opened else self._disarm_tools())
+        h.addWidget(toggle)
         self.btn_level3 = QPushButton("Level: pick 3 points")
         self.btn_level3.setCheckable(True)
         self.btn_level3.setToolTip("Click 3 points on the height map; the measured height is levelled through them "
                                    "and every layer and parameter is recomputed")
         self.btn_level3.toggled.connect(self._level_mode)
-        h.addWidget(self.btn_level3)
+        tools.addWidget(self.btn_level3)
         self.btn_mask = QPushButton("Exclude ROI")
         self.btn_mask.setToolTip("First press shows the pink rectangle to place; the next press excludes its pixels "
                                  "from the measured height and recomputes every parameter")
         self.btn_mask.clicked.connect(lambda: self._tool_pressed("mask"))
-        h.addWidget(self.btn_mask)
+        tools.addWidget(self.btn_mask)
         self.btn_step = QPushButton("Step height A→B")
         self.btn_step.setToolTip("First press shows the two orange rectangles to place on the two terraces; the next "
                                  "press measures the step between them (common-tilt removed)")
         self.btn_step.clicked.connect(lambda: self._tool_pressed("step"))
-        h.addWidget(self.btn_step)
+        tools.addWidget(self.btn_step)
         self.btn_tool_cancel = QPushButton("Cancel tool")
         self.btn_tool_cancel.clicked.connect(self._disarm_tools)
         self.btn_tool_cancel.hide()
@@ -630,13 +641,16 @@ class MainWindow(QMainWindow):
         self.btn_tools_reset.setToolTip("Restore the reconstructed height (undo levelling and exclusions)")
         self.btn_tools_reset.setEnabled(False)
         self.btn_tools_reset.clicked.connect(self._reset_height_tools)
-        h.addWidget(self.btn_tools_reset)
+        tools.addWidget(self.btn_tools_reset)
         self.chk_topo_grains = QCheckBox("Feature parameters")
         self.chk_topo_grains.setToolTip("Compute Spd, Spc, S5p, S5v, S10z and the topographic hills (Wolf-pruned peaks, "
                                         "5 % of Sz) of the filtered surface; takes seconds per megapixel")
         self.chk_topo_grains.toggled.connect(self._show_result)
-        h.addWidget(self.chk_topo_grains)
-        return h.layout()
+        tools.addWidget(self.chk_topo_grains)
+        layout = h.layout()
+        layout.addWidget(tools)
+        layout.addWidget(self.lbl_height)
+        return layout
 
     def _build_3d(self):
         lay = QVBoxLayout(self.tab3d)
@@ -2574,6 +2588,8 @@ class MainWindow(QMainWindow):
     def _show_result(self):
         r = self.result
         self._update_card()
+        for widget in (self.height_controls, self.prof_plot, self.prof_label):
+            widget.setVisible(r is not None)
         if self.cmb_edf.currentIndex() == 1 and self.sr_result is not None:
             sr = self.sr_result
             self.p_edf.set_image(np.clip(sr["image"], 0, 255), sr["um_per_px"], levels=(0, 255), unit="DN", autorange=True)
@@ -2621,6 +2637,9 @@ class MainWindow(QMainWindow):
                 self._locked_levels = lk
             levels = lk[1]
         self.p_height.bar.setColorMap(pg.colormap.get("cividis" if mode == 2 else "viridis"))
+        legend = self.p_height.bar.getAxis("left")
+        legend.enableAutoSIPrefix(False)
+        legend.setLabel("confidence" if mode == 2 else "height", units=unit)
         self.p_height.set_image(data, um, levels=levels, unit=unit)
         self.p_height.extra = r["confidence"]
         if not self.prof_roi.isVisible():

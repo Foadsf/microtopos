@@ -236,12 +236,18 @@ class ImagePanel(pg.GraphicsLayoutWidget):
             a = self.plot.getAxis(ax)
             a.setPen(pg.mkPen(t["border"]))
             a.setTextPen(pg.mkPen(t["muted"]))
+        if self.bar is not None:
+            self.bar.axis.setPen(pg.mkPen(t["border"]))
+            self.bar.axis.setTextPen(pg.mkPen(t["muted"]))
+            self.bar.getAxis("left").setTextPen(pg.mkPen(t["muted"]))
         self.empty.setColor(t["muted"])
         self.readout.setColor(t["text"])
         self.readout.fill = pg.mkBrush(*hex_rgb(t["elevated"]), 220)
 
     def _show_empty(self, on: bool):
         self.empty.setVisible(on)
+        if self.bar is not None:
+            self.bar.setVisible(not on)
         if on:
             self.img.clear()
             self.overlay.clear()

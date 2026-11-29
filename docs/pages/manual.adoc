@@ -3,7 +3,7 @@
 
 This is the reference for every control. For a guided introduction, see the xref:quick-start.adoc[quick start] and the xref:tutorials.adoc[tutorials].
 
-image::overview-dark.png[The main window: checklist (left), coach line, tabs and views (middle), telemetry (right)]
+image::overview-light.png[The main window with the checklist on the left, height map in the centre and telemetry on the right]
 
 == Header, coach line and result line
 
@@ -25,7 +25,7 @@ The header chips summarise the capture at a glance:
 
 With the simulator selected, the checklist identifies both scales as *Simulated*. Camera scale indicators return when a real camera or recording is selected.
 
-The result line shows the selected map's label, objective, `XY` status, `Z` status (`CALIBRATED`, `ESTIMATED`, `NOMINAL` or `SIMULATED`, with the unit and whether the sweep direction is known), the valid fraction and the number of warnings. *Set Z…* states the knob travel and direction of that sweep; *View height* opens the Height tab. Use the *View* menu to hide either panel, restore the panel layout, or switch between light and dark themes.
+The result line shows the selected map's label, objective, `XY` status, `Z` status (`CALIBRATED`, `ESTIMATED`, `NOMINAL` or `SIMULATED`, with the unit and whether the sweep direction is known), the valid fraction and the number of warnings. *Set Z…* states the knob travel and direction of that sweep. *View height* opens the Height tab. MicroTopos opens in light mode on first launch. Choose *Dark theme* in the *View* menu to switch. MicroTopos remembers your choice. The same menu lets you hide either side panel or restore the panel layout.
 
 The *coach line* under the header always describes the current situation and the next useful action. It changes with the state, for example during a sweep, after an ignored sweep, when tracking is lost or when you pan too fast. If you are unsure what to do, read it first.
 
@@ -107,7 +107,7 @@ The tool bar of each view sits above the image. Every 2D view has µm axes; hove
 Live:: *Start Z capture* and *Finish Z capture* control a manual sweep. Space also controls capture when the image has focus. Open *Preview options* to change the overlays, brightness stretch or colour preview. *Outline in-focus regions* marks the areas that are currently at their sharpest during a sweep. *Show clipped pixels* stripes saturated areas in magenta. With a camera selected, *Record raw stream* saves every frame for replay with `--replay`: the camera's exact MJPEG bytes, or lossless PNG when the camera only delivers decoded frames. A full disk or a write error stops the recording with a message.
 Mosaic:: the stitched map, with the camera box. *Image*, *Image + height overlay* or *Height only*, with an overlay opacity slider. Open *Mosaic tools* for blending, tracking, insets, exporting or resetting the mosaic (kbd:[R]). Height maps are only levelled and blended with maps of the same quantity: calibrated µm with calibrated µm. A map in relative frames, or with an unknown direction, keeps its own colour scale and is never blended. The legend says how many groups there are. A height map that finishes after the mosaic was reset is not pinned into the new mosaic. Very large mosaics are drawn at a reduced scale, which the status line shows.
 All-in-focus:: the extended-depth-of-field image at full resolution; *Overlay grain boundaries*.
-Height:: filtered height, raw height or confidence; history of the last 10 maps; *Lock colour range* keeps one scale while you compare maps; profile line and plot. The profile values are unfiltered and labelled with their unit; in the confidence view the line shows confidence only.
+Height:: Once a map is available, choose *Filtered height*, *Unfiltered height* or *Confidence*. Move the profile line to sample the selected layer. Use the history to revisit the last 10 maps and *Lock colour range* to compare heights on the same scale. Expand *Height tools* to level a surface, exclude a region, measure a step or calculate feature parameters. Closing the tools cancels an unfinished placement.
 3D:: the surface in perspective; *Z exaggeration* (shown on the status line) and colour map (viridis, cividis, inferno, plasma, magma, turbo). Pixels without a depth are holes, not a flat fill. The view is kept when you change the colours. Expand *Reconstruction settings* to choose the backend, focus-breathing correction and strip-wise reconstruction.
 Report:: what the numbers are first (calibration and direction status, warnings, the surface operator), then height, material-ratio, spatial, repeatability and image-based groups. A withheld value says why. Provenance comes last (kbd:[F1] opens it).
 

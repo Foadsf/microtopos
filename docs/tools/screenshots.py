@@ -161,13 +161,11 @@ def main():
     shot("live-rotated")
     w.sp_rot.setValue(0.0)
 
-    # light theme, for the landing page
-    w._toggle_theme()
+    # Capture both appearances from the same result, starting in the first-launch theme.
     w.tabs.setCurrentIndex(3)
     w._open_step(5)
     shot("overview-light")
     w._toggle_theme()
-    w.tabs.setCurrentIndex(3)
     shot("overview-dark")
     w.close()
     pump(app, 0.5)

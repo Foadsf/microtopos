@@ -22,7 +22,7 @@ link:install.html[Download {version},role="btn primary"] link:quick-start.html[T
 Portable single-file programs; nothing to install. Try it first with the built-in simulator, no microscope needed.
 ====
 
-image::overview-dark.png[The MicroTopos window with a height map and its profile]
+image::overview-light.png[The MicroTopos window with a height map and its profile]
 --
 
 == What it does

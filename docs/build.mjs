@@ -102,7 +102,7 @@ PAGES.forEach((p, i) => {
 <meta name="description" content="${esc(p.description)}">
 <meta property="og:title" content="${esc(title)}">
 <meta property="og:description" content="${esc(p.description)}">
-<meta property="og:image" content="images/overview-dark.png">
+<meta property="og:image" content="images/overview-light.png">
 <link rel="icon" href="images/logo.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>

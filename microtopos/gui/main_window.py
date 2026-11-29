@@ -929,14 +929,29 @@ class MainWindow(QMainWindow):
     def _fit_left_dock(self):
         """The pages scroll vertically only, so the panel must be at least as wide as the widest page; otherwise its
         right part is cut off under the middle panel (seen on the Camera page: 369 px of content in 344 px). Run after
-        building and after every theme change, since the style sheet changes fonts and padding."""
+        building, after every theme change (the style sheet changes fonts and padding) and once the window is shown.
+
+        The chrome between the dock's edge and a page's viewport is measured on the shown window: dock width minus the
+        visible page's viewport width, plus the scroll bar when it is not showing. Before the window is shown it is
+        estimated from style metrics; that estimate fell short by 1 px on Linux and by 6 px on macOS
+        (tests/test_gui_layout.py)."""
+        for i in range(self.stack.count()):  # a page not shown yet is not polished: its style-sheet fonts and padding
+            page = self.stack.widget(i).widget()  # would be missing from its size hint (Inspect: 271 px, 290 shown)
+            page.ensurePolished()
+            if page.layout() is not None:
+                page.layout().activate()
         need = max(self.stack.widget(i).widget().minimumSizeHint().width() for i in range(self.stack.count()))
+        sc = self.stack.currentWidget()
         sb = self.style().pixelMetric(QStyle.PM_ScrollBarExtent)
-        m = self.dock_left.widget().layout().contentsMargins()
-        # the chrome around a page: the scroll area's frame and the dock's own frame, both sides (left out, a page
-        # that needed 290 px got a 289 px viewport once a page was wider than the 300 px floor allowed for)
-        frames = 2 * self.stack.widget(0).frameWidth() + 2 * self.style().pixelMetric(QStyle.PM_DockWidgetFrameWidth)
-        self.dock_left.setMinimumWidth(max(300, need + sb + m.left() + m.right() + frames + 4))
+        if self.dock_left.isVisible() and sc is not None and sc.viewport().width() > 0:
+            chrome = self.dock_left.width() - sc.viewport().width()
+            if not sc.verticalScrollBar().isVisible():
+                chrome += max(sb, sc.verticalScrollBar().sizeHint().width())
+        else:
+            m = self.dock_left.widget().layout().contentsMargins()
+            chrome = (sb + m.left() + m.right() + 2 * self.stack.widget(0).frameWidth()
+                      + 2 * self.style().pixelMetric(QStyle.PM_DockWidgetFrameWidth) + 4)
+        self.dock_left.setMinimumWidth(max(300, need + chrome))
 
     def _open_step(self, k: int):
         for i, b in enumerate(self.step_btns):
@@ -3957,6 +3972,11 @@ class MainWindow(QMainWindow):
                 round((p.x() + s.x()) / um), round((p.y() + s.y()) / um))
 
     # ================================================================== shutdown
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        # the dock's chrome can be measured once it is laid out on screen (_fit_left_dock)
+        QTimer.singleShot(0, self, self._fit_left_dock)
+
     def closeEvent(self, ev):
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("state", self.saveState())

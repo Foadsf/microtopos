@@ -41,11 +41,13 @@ image::step-camera.png[Step 1,role=narrow]
 
 Source:: a camera, *Simulator (synthetic specimen)*, or a recording given with `--replay`. A microscope camera is preferred over a laptop webcam at start-up.
 Capture size:: 1920×1080 or 1280×720. Both are 16:9, and a lateral calibration made at one carries over to the other; a mode with another aspect ratio (for example 4:3) needs its own calibration, because a camera cannot say whether it is a crop or a rescale of the sensor. Z-stacks use the full capture size, and live analysis uses a 640 px preview.
-Advanced camera settings:: expands the exposure, gamma, view rotation and stage controls.
+Advanced camera settings:: expands the exposure, gamma, camera response, rolling shutter, view rotation and stage controls.
 Automatic exposure:: off by default and for all measurements.
 Exposure slider:: manual exposure in milliseconds. It applies while you drag, and its range is the one the camera reports. *Set once* adjusts it until the brightest areas are just below saturation, then keeps it locked.
 View rotation:: rotates the 2D views (Live, Mosaic, All-in-focus, Height, coverage) for a camera that sits rotated in the eyepiece. *Measure from X pan* sets it from a movement of the X knob alone. Display only: see xref:tutorial-mosaic.adoc#rotating-the-views[rotating the views].
-Linearise gamma:: converts the camera's gamma-encoded output to linear luminance before analysis. Off: Rec.601 luma of the camera's output.
+Linearise gamma:: converts the camera's gamma-encoded output to linear luminance before analysis, using this camera's measured response when available or assuming gamma 2.2 otherwise. Off: Rec.601 luma of the camera's output.
+Measure camera response:: steps exposure through the camera's range on a still view to measure its tone curve (stored per camera and capture size; refused if brightness does not follow exposure).
+Measure rolling shutter:: collects pairs of still and fast-pan frames to measure the sensor's row-readout fraction and straighten fast-pan frames before mosaic stitching.
 Device reports:: the values the camera actually accepted, read back after setting them.
 Simulator demo:: Choose *Run focus sweep* for a height map, *Pan around* for a mosaic, or *Sweep + reversal* to reverse direction during a sweep.
 
@@ -72,13 +74,15 @@ Results and sessions record the optics of the objective they were made with, so 
 
 IMPORTANT: The nameplate magnification does not give the true pixel size. The camera's sensor pitch and any relay lens between the eyepiece tube and the sensor are unknown, so calibrate the lateral scale once per objective with a stage micrometer (step 4). Until then lengths are *nominal*.
 
+Measure colour fringes:: on a textured, in-focus colour view held still, estimates lateral chromatic aberration (red and blue scale and shift relative to green) for the current objective and capture size and removes those fringes from colour outputs without changing the measurement luma.
+
 === 3. Dark & flat
 
-Records averaged dark and flat frames for the current objective, capture size and exposure. See xref:tutorial-calibration.adoc#dark-and-flat-frames-step-3-optional[calibration].
+Records averaged dark and flat frames for the current objective, capture size and exposure. Without a blank reference, *Estimate flat while panning* derives the shading from panning the specimen in two directions over 2–3 field widths and stores it labelled as estimated. See xref:tutorial-calibration.adoc#dark-and-flat-frames-step-3-optional[calibration].
 
 === 4. Lateral scale
 
-Calibrates µm per pixel with the blue line on a stage micrometer. See xref:tutorial-calibration.adoc#lateral-scale-step-4[calibration].
+Calibrates µm per pixel with the blue line on a stage micrometer. *Measure lens distortion* estimates radial barrel or pincushion distortion from panning a textured specimen in two directions and undistorts frames before mosaic stitching. See xref:tutorial-calibration.adoc#lateral-scale-step-4[calibration].
 
 === 5. Z scale
 
@@ -98,15 +102,19 @@ Form removal order:: polynomial removed before roughness: 0 = mean only, 1 = pla
 S-filter λs / L-filter λc:: the ISO 16610-61 Gaussian filter cut-offs in µm. The S-filter removes noise below λs; the optional L-filter removes waviness above λc. A cut-off shorter than 4 pixels is not applied, and the report says so.
 Repeat sweep here:: the next sweep at the same place is compared with the last for repeatability, σ~inst~.
 Recompute metrology:: recomputes the report with the current filter settings without a new sweep (in the background).
-Super-resolution (experimental):: Choose the output scale (2×, 3× or 4×), the drizzle drop size and whether to apply deconvolution. *Super-resolve current view* combines still frames with sub-pixel shifts onto the finer grid. Frames that do not register reliably are left out. It refuses when the frames have too little sub-pixel motion between them to add information.
+Stack still frames:: aligns and merges still frames on the camera's own pixel grid with outlier rejection and optional Richardson–Lucy sharpening (rebuilding from the camera's JPEG data when available).
+Measure sharpness from an edge:: runs the slanted-edge method on a straight, slightly tilted edge held still to measure MTF50 and optical blur σ, used for sharpening stacks and super-resolution for this objective and capture size.
+HDR still (exposure bracket):: merges frames taken across exposures through the camera's measured response into a relative radiance image.
+Export still image…:: saves the shown still image (stack, super-resolution or HDR) as a 32-bit float TIFF (plus RGB TIFF when colour is present) and provenance JSON.
+Super-resolution (experimental):: Choose the output scale (2×, 3× or 4×), the drizzle drop size and whether to apply deconvolution. *Super-resolve current view* combines still frames with sub-pixel shifts onto the finer grid. Frames that do not register reliably are left out. It refuses when the frames have too little sub-pixel motion between them to add information, or when the camera already samples finer than the optics resolve.
 
 == The views (middle)
 
 The tool bar of each view sits above the image. Every 2D view has µm axes; hover for the value under the cursor, scroll to zoom, drag to pan, and click the small *A* button in the corner (or right-click › *View All*) to show everything again.
 
-Live:: *Start Z capture* and *Finish Z capture* control a manual sweep. Space also controls capture when the image has focus. Open *Preview options* to change the overlays, brightness stretch or colour preview. *Outline in-focus regions* marks the areas that are currently at their sharpest during a sweep. *Show clipped pixels* stripes saturated areas in magenta. With a camera selected, *Record raw stream* saves every frame for replay with `--replay`: the camera's exact MJPEG bytes, or lossless PNG when the camera only delivers decoded frames. A full disk or a write error stops the recording with a message.
+Live:: *Start Z capture* and *Finish Z capture* control a manual sweep. Space also controls capture when the image has focus. Open *Preview options* to change the overlays, brightness stretch, colour preview or *White balance* (grey-world colour balance for colour outputs only; right-click to reset). *Outline in-focus regions* marks the areas that are currently at their sharpest during a sweep. *Show clipped pixels* stripes saturated areas in magenta. With a camera selected, *Record raw stream* saves every frame for replay with `--replay`: the camera's exact MJPEG bytes, or lossless PNG when the camera only delivers decoded frames. A full disk or a write error stops the recording with a message.
 Mosaic:: the stitched map, with the camera box. *Image*, *Image + height overlay* or *Height only*, with an overlay opacity slider. Open *Mosaic tools* for blending, tracking, insets, exporting or resetting the mosaic (kbd:[R]). Height maps are only levelled and blended with maps of the same quantity: calibrated µm with calibrated µm. A map in relative frames, or with an unknown direction, keeps its own colour scale and is never blended. The legend says how many groups there are. A height map that finishes after the mosaic was reset is not pinned into the new mosaic. Very large mosaics are drawn at a reduced scale, which the status line shows.
-All-in-focus:: the extended-depth-of-field image at full resolution; *Overlay grain boundaries*.
+All-in-focus:: switches between the extended-depth-of-field image at full resolution (with *Overlay grain boundaries*) and the latest *Still image (stack / super-resolution)*.
 Height:: Once a map is available, choose *Filtered height*, *Unfiltered height* or *Confidence*. Move the profile line to sample the selected layer. Use the history to revisit the last 10 maps and *Lock colour range* to compare heights on the same scale. Expand *Height tools* to level a surface, exclude a region, measure a step or calculate feature parameters. Closing the tools cancels an unfinished placement.
 3D:: the surface in perspective; *Z exaggeration* (shown on the status line) and colour map (viridis, cividis, inferno, plasma, magma, turbo). Pixels without a depth are holes, not a flat fill. The view is kept when you change the colours. Expand *Reconstruction settings* to choose the backend, focus-breathing correction and strip-wise reconstruction.
 Report:: what the numbers are first (calibration and direction status, warnings, the surface operator), then height, material-ratio, spatial, repeatability and image-based groups. A withheld value says why. Provenance comes last (kbd:[F1] opens it).

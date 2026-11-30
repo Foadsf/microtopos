@@ -7,6 +7,7 @@ are delivered through callbacks, which the GUI marshals onto its own thread.
 from __future__ import annotations
 
 import collections
+import math
 import threading
 import time
 import traceback
@@ -30,7 +31,7 @@ from .calibration import (
 )
 from .camera import FrameSource, SimulatorSource
 from .distortion import DistortionEstimator, RadialModel
-from .flatfield import FlatEstimator
+from .flatfield import BLACK_FLOOR, SATURATED_LUMA, FlatEstimator
 from .focus import focus_map
 from .kinematics import Override, State, StateMachine
 from .mosaic import (
@@ -238,7 +239,9 @@ class LiveEngine:
         self.flat_status: str | None = None  # the last estimate's outcome, for the GUI
         self.last_flat_estimate: dict | None = None  # FlatEstimator.result() of the last completed estimate
         self._ro_req = None  # rolling-shutter measurement in progress (start_readout_estimate)
+        self.readout_status: str | None = None
         self._dist_req = None  # lens-distortion estimate in progress (start_distortion_estimate)
+        self.distortion_status: str | None = None
         self.calib_error: str | None = None
         self.events: collections.deque = collections.deque(maxlen=500)  # (seq, text) for diagnostics
         self._last_state = None
@@ -445,7 +448,14 @@ class LiveEngine:
         if r["est"] is None:
             cal = self.store.get(self.objective)
             dark = cal.darks.get(radiometric_key(raw.shape, self.exposure))
-            r["est"] = FlatEstimator(raw.shape, downsample=max(2, w // 320), dark=dark)
+            if self.linearize:
+                resp = self.response_for(raw.shape)
+                sat_lim = float(bgr_to_luma(np.array([[round(SATURATED_LUMA)]], np.uint8), True, resp)[0, 0])
+                black_lim = float(bgr_to_luma(np.array([[round(BLACK_FLOOR)]], np.uint8), True, resp)[0, 0])
+            else:
+                sat_lim, black_lim = SATURATED_LUMA, BLACK_FLOOR
+            r["est"] = FlatEstimator(raw.shape, downsample=max(2, w // 320), dark=dark,
+                                     saturation=sat_lim, black_floor=black_lim)
             r["est"].add(raw, None)
             return
         if feat.cut:
@@ -479,7 +489,15 @@ class LiveEngine:
         key = (cam, tuple(shape[:2]))
         if getattr(self, "_ro_key", None) != key:
             v = self.store.get_camera_value("readout", cam, shape[:2])
-            self._ro_key, self._ro = key, (float(v["rho"]) if v and v.get("rho") is not None else None)
+            rho = None
+            if isinstance(v, dict) and v.get("rho") is not None:
+                try:
+                    cand = float(v["rho"])
+                    if math.isfinite(cand):
+                        rho = cand
+                except (TypeError, ValueError):
+                    pass
+            self._ro_key, self._ro = key, rho
         return self._ro
 
     def forget_readout(self) -> None:
@@ -490,12 +508,15 @@ class LiveEngine:
         then pans fast, stops, pans fast in another direction... Pairs are taken while the view is within
         READOUT_REACH of the still frame (preview pixels, the velocities' unit)."""
         with self._lock:
+            self.readout_status = None
             self._ro_req = {"gen": self.source_generation, "ref": None, "disp": np.zeros(2), "pairs": [],
-                            "shape": None}
+                            "shape": None, "prev_shape": None}
 
-    def cancel_readout_estimate(self) -> None:
+    def cancel_readout_estimate(self, why: str = "cancelled") -> None:
         with self._lock:
-            self._ro_req = None
+            if self._ro_req is not None:
+                self._ro_req = None
+                self.readout_status = f"Rolling shutter measurement {why}."
 
     def readout_progress(self) -> tuple[int, int] | None:
         r = self._ro_req
@@ -512,17 +533,30 @@ class LiveEngine:
 
     def _feed_readout(self, prev: np.ndarray, feat) -> None:
         r = self._ro_req
-        if r["gen"] != self.source_generation or len(r["pairs"]) >= READOUT_PAIRS:
+        if len(r["pairs"]) >= READOUT_PAIRS:
+            return
+        if r["shape"] is None:
+            r["shape"] = self._frame_shape
+            r["prev_shape"] = prev.shape
+        if (r["gen"] != self.source_generation
+                or r["prev_shape"] != prev.shape
+                or r["shape"] != self._frame_shape):
+            self._ro_req = None
+            self.readout_status = "Rolling shutter measurement cancelled: the camera or capture size changed."
             return
         ph, pw = prev.shape
+        shift = np.array([feat.dx_field * pw, feat.dy_field * ph])
         v = self._velocity(feat, pw, ph)
         speed = float(np.hypot(*v))
         if speed < READOUT_STILL_PX and not feat.cut:  # at rest: this frame is the new still reference
-            r["ref"], r["disp"], r["shape"] = (prev.copy(), (float(v[0]), float(v[1]))), np.zeros(2), self._frame_shape
+            r["ref"] = (prev.copy(), (float(v[0]), float(v[1])))
+            r["disp"] = np.zeros(2)
+            r["shape"] = self._frame_shape
+            r["prev_shape"] = prev.shape
             return
         if r["ref"] is None:
             return
-        r["disp"] = r["disp"] + v
+        r["disp"] = r["disp"] + shift
         if feat.cut or float(np.hypot(*r["disp"])) > READOUT_REACH * min(pw, ph):
             r["ref"] = None  # too far from the still frame (or lost): wait for the next stop
             return
@@ -559,7 +593,8 @@ class LiveEngine:
         half-diagonal, so it carries over to a scaled copy of the same field), cached; None without a model."""
         cal = self.store.get(self.objective)
         d = cal.distortion.get(f"{shape[1]}x{shape[0]}")
-        key = (self.objective.name, tuple(shape[:2]), tuple(preview_shape), None if d is None else (d["k1"], d["k2"]))
+        sig = (d.get("k1"), d.get("k2")) if isinstance(d, dict) else None
+        key = (self.objective.name, tuple(shape[:2]), tuple(preview_shape), sig)
         if getattr(self, "_undist_key", None) != key:
             model = distortion_for(cal, shape[:2])
             self._undist_key = key
@@ -572,12 +607,15 @@ class LiveEngine:
         """Estimate the objective's radial distortion from the next pan (distortion.DistortionEstimator). The GUI
         takes the estimator once it is ready (take_distortion_estimator) and solves it off the engine thread."""
         with self._lock:
+            self.distortion_status = None
             self._dist_req = {"gen": self.source_generation, "objective": self.objective.name, "est": None,
                               "shape": None}
 
-    def cancel_distortion_estimate(self) -> None:
+    def cancel_distortion_estimate(self, why: str = "cancelled") -> None:
         with self._lock:
-            self._dist_req = None
+            if self._dist_req is not None:
+                self._dist_req = None
+                self.distortion_status = f"Lens distortion measurement {why}."
 
     def distortion_progress(self) -> dict | None:
         r = self._dist_req
@@ -597,6 +635,7 @@ class LiveEngine:
         if r["gen"] != self.source_generation or r["objective"] != self.objective.name \
                 or (r["shape"] is not None and r["shape"] != raw.shape):
             self._dist_req = None
+            self.distortion_status = "Lens distortion measurement cancelled: the camera mode or objective changed."
             return
         h, w = raw.shape
         if r["est"] is None:

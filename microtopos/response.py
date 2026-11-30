@@ -4,15 +4,13 @@ The camera delivers 8-bit values after an in-camera tone curve that nobody has p
 the inverse of that curve, g: DN -> relative linear exposure, from frames of a still scene taken at known
 exposure times, instead of assuming a power law (`calibration.bgr_to_luma(..., linearize=True)` assumes 2.2).
 
-Method: Debevec & Malik (1997), solved by OpenCV's `cv2.createCalibrateDebevec` (log-domain least squares with
-a second-difference smoothness term and OpenCV's triangle weights). OpenCV places its sample pixels on a fixed
-grid regardless of content, so their levels follow the image histogram (mostly dark for this camera). This module
-chooses the sample pixels itself, spread evenly over the brightness range of the scene, and hands them to the
-solver as a 1 x P image per exposure; each channel is solved separately as a 1-channel problem.
+Method: Debevec & Malik (1997), solved directly as a sparse log-domain linear least-squares system with triangle
+weights and a second-difference smoothness term (the same equations as OpenCV's `cv2.createCalibrateDebevec`, which
+runs a dense SVD and took >4 minutes for 24 frames on Windows). Sample pixels are spread evenly over the brightness
+range of the scene, and each channel is solved separately as a 1-channel problem.
 `cv2.createCalibrateRobertson` was tried and is not used: on a synthetic sRGB camera (11 exposures, 320 x 240) its
 default 30 iterations left 4.3 % maximum error between 10 and 245 DN and 300 iterations 2.2 % (11 s), against
-about 1 % for Debevec in under a second; and on OpenCV 5.0.0 it aborts the process (double free) when given
-1-channel images.
+about 1 % for Debevec; and on OpenCV 5.0.0 it aborts the process (double free) when given 1-channel images.
 
 What the result is and is not:
 * A measured camera response for the exposure settings, sensor mode and in-camera processing in force when the
@@ -31,8 +29,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-import cv2
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 LEVELS = 256
 MIN_DISTINCT_EXPOSURES = 3
@@ -84,8 +83,8 @@ class ResponseCurve:
         self.exposures_s = tuple(float(t) for t in self.exposures_s)
         dn = np.arange(LEVELS)
         self.measured = np.stack([(dn >= a) & (dn <= b) for a, b in self.observed_range])
-        if np.any(np.diff(self.lut, axis=1) < 0):
-            raise ValueError("a camera response LUT must be non-decreasing")
+        if not np.all(np.isfinite(self.lut)) or np.any(self.lut[:, -1] <= 0) or np.any(np.diff(self.lut, axis=1) < 0):
+            raise ValueError("a camera response LUT must be finite, non-decreasing and positive at full scale")
 
     def to_json(self) -> dict:
         """Plain lists and numbers, for the calibration JSON. float32 values survive the round trip exactly."""
@@ -103,8 +102,9 @@ class ResponseCurve:
 
     @classmethod
     def from_json(cls, d: dict) -> ResponseCurve:
-        if d.get("kind") != "measured camera response" or d.get("version") != 1:
-            raise ValueError(f"not a version-1 measured camera response: kind={d.get('kind')!r}")
+        if not isinstance(d, dict) or d.get("kind") != "measured camera response" or d.get("version") != 1:
+            kind = d.get("kind") if isinstance(d, dict) else type(d).__name__
+            raise ValueError(f"not a version-1 measured camera response: kind={kind!r}")
         return cls(
             lut=np.asarray(d["lut"], np.float32),
             channels=d["channels"],
@@ -204,13 +204,57 @@ def _choose_samples(z: np.ndarray, n: int) -> np.ndarray:
     return np.unique(order[pos])
 
 
+def _debevec_sparse(pts: np.ndarray, t: np.ndarray, smoothness: float) -> np.ndarray:
+    """Solve the Debevec-Malik (1997) log-response system sparsely (returns exp(g) of length LEVELS)."""
+    z_grid = np.arange(LEVELS, dtype=np.float64)
+    w = np.where(z_grid <= 127, z_grid, 255.0 - z_grid)
+    # Drop sample pixels observed with nonzero weight in fewer than 2 frames (underdetermined ln E_j)
+    keep = (w[pts] > 0).sum(axis=0) >= 2
+    pts = pts[:, keep]
+    n_exp, n_pix = pts.shape
+    if n_pix == 0:
+        raise ValueError("no sample pixel is observed at non-extreme DN in two exposures")
+    n_data = n_exp * n_pix
+    rows_d = np.arange(n_data)
+    z_flat = pts.ravel().astype(np.int64)
+    w_flat = w[z_flat]
+    pix_flat = np.tile(np.arange(n_pix), n_exp)
+    lt_flat = np.repeat(np.log(t.astype(np.float64)), n_pix)
+    # Data equations: w(z) * (g[z] - ln E_j) = w(z) * ln(t_i)
+    r1 = np.concatenate([rows_d, rows_d])
+    c1 = np.concatenate([z_flat, LEVELS + pix_flat])
+    v1 = np.concatenate([w_flat, -w_flat])
+    b1 = w_flat * lt_flat
+    # Gauge constraint: g[128] = 0
+    r2 = np.array([n_data])
+    c2 = np.array([REFERENCE_DN])
+    v2 = np.array([1.0])
+    b2 = np.array([0.0])
+    # Smoothness equations: lambda * w(z) * (g[z-1] - 2 g[z] + g[z+1]) = 0 for z = 1..254
+    zs = np.arange(1, LEVELS - 1)
+    rs = n_data + 1 + np.arange(LEVELS - 2)
+    ws = float(smoothness) * w[zs]
+    r3 = np.concatenate([rs, rs, rs])
+    c3 = np.concatenate([zs - 1, zs, zs + 1])
+    v3 = np.concatenate([ws, -2.0 * ws, ws])
+    b3 = np.zeros(LEVELS - 2)
+    A = sp.csr_matrix(
+        (np.concatenate([v1, v2, v3]), (np.concatenate([r1, r2, r3]), np.concatenate([c1, c2, c3]))),
+        shape=(n_data + LEVELS - 1, LEVELS + n_pix),
+    )
+    b = np.concatenate([b1, b2, b3])
+    AtA = (A.T @ A).tocsc()
+    x = spla.spsolve(AtA, A.T @ b)
+    if not np.all(np.isfinite(x[:LEVELS])):
+        x = spla.lsqr(A, b, atol=1e-12, btol=1e-12)[0]
+    return np.exp(np.clip(x[:LEVELS], -50.0, 50.0))
+
+
 def _solve_channel(z: np.ndarray, t: np.ndarray, samples: int, smoothness: float):
     """Raw Debevec log-response for one channel; returns (g, observed (lo, hi))."""
     idx = _choose_samples(z, samples)
     pts = z[:, idx]  # (n_exposures, P)
-    imgs = [np.ascontiguousarray(p.reshape(1, -1)) for p in pts]
-    cal = cv2.createCalibrateDebevec(samples=idx.size, lambda_=float(smoothness), random=False)
-    g = cal.process(imgs, t.astype(np.float32)).reshape(-1).astype(np.float64)
+    g = _debevec_sparse(pts, t, smoothness)
     if g.size != LEVELS or not np.all(np.isfinite(g)) or np.any(g <= 0):
         raise ValueError("the response solver returned a non-finite or non-positive curve")
     counts = np.bincount(pts.ravel(), minlength=LEVELS)
@@ -278,7 +322,7 @@ def estimate_response(frames, exposures_s, *, samples: int = DEFAULT_SAMPLES,
         exposures_s=tuple(t),
         observed_range=ranges,
         reference_dn=ref,
-        method=(f"Debevec-Malik via cv2.createCalibrateDebevec (lambda={smoothness:g}, up to {samples} sample pixels "
+        method=(f"Debevec-Malik sparse least squares (lambda={smoothness:g}, up to {samples} sample pixels "
                 "per channel spread over the scene brightness, 1-channel solves)"),
         inconsistency_dn=float("nan"),
     )
@@ -337,10 +381,14 @@ def _inconsistency_dn(stack: np.ndarray, t: np.ndarray, curve: ResponseCurve) ->
     if not np.any(good):
         raise ValueError("no pixel is well exposed in two exposures; the series cannot be checked for a still scene")
     worst = 0.0
+    checked = 0
     for j in range(n):
         if np.count_nonzero(good[j]) < MIN_CONSISTENCY_OBSERVATIONS:
             continue  # this exposure has (almost) no well-exposed pixel seen in another exposure too
+        checked += 1
         worst = max(worst, float(np.median(np.abs(sub[j].astype(np.float64) - pred[j])[good[j]])))
+    if checked == 0:
+        raise ValueError("too few well-exposed pixels overlap between exposures to check for a still scene")
     return worst
 
 

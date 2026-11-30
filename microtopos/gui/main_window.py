@@ -1332,20 +1332,43 @@ class MainWindow(QMainWindow):
         if self.source is None or self.source.latest() is None or self.source.latest()[0].ndim != 3:
             self.notify("Measuring colour fringes needs a colour frame from the camera.", "warning")
             return
-        self._ca_frames, self._ca_seq = [], -1
+        self._ca_req = {"frames": [], "seq": -1, "gen": self.engine.source_generation, "obj": self.obj,
+                        "t0": time.monotonic(), "shape": None}
         self.btn_measure_ca.setEnabled(False)
         QTimer.singleShot(0, self, self._ca_collect)
 
+    def _ca_cancel(self, msg: str | None = None):
+        self._ca_req = None
+        self.btn_measure_ca.setEnabled(True)
+        if msg:
+            self.notify(msg, "warning")
+
     def _ca_collect(self):
         """Three distinct frames, 150 ms apart, then the estimate in a background job."""
-        item = self.source.latest() if self.source is not None else None
-        if item is not None and item[2] != self._ca_seq:
-            self._ca_seq = item[2]
-            self._ca_frames.append(np.ascontiguousarray(item[0]))
-        if len(self._ca_frames) < CA_FRAMES:
+        req = getattr(self, "_ca_req", None)
+        if req is None or getattr(self, "_closing", False):
+            self._ca_cancel()
+            return
+        if self.source is None or self.engine.source_generation != req["gen"] or self.obj is not req["obj"]:
+            self._ca_cancel("Colour-fringe measurement cancelled: the camera or objective changed.")
+            return
+        if time.monotonic() - req["t0"] > 10.0:
+            self._ca_cancel("Colour-fringe measurement timed out: no new colour frames arrived.")
+            return
+        item = self.source.latest()
+        if item is not None and item[2] != req["seq"]:
+            frame = item[0]
+            if frame is None or frame.ndim != 3 or (req["shape"] is not None and frame.shape != req["shape"]):
+                self._ca_cancel("Colour-fringe measurement cancelled: the frame format or size changed.")
+                return
+            req["seq"] = item[2]
+            req["shape"] = frame.shape
+            req["frames"].append(np.ascontiguousarray(frame))
+        if len(req["frames"]) < CA_FRAMES:
             QTimer.singleShot(150, self, self._ca_collect)
             return
-        frames, obj = self._ca_frames, self.obj
+        frames, obj = req["frames"], req["obj"]
+        self._ca_req = None
         job = Job(_ca_job, frames, label="Colour fringes")
 
         def done(ca):
@@ -1353,6 +1376,11 @@ class MainWindow(QMainWindow):
             if not ca.significant:
                 self.notify(f"No measurable colour fringes for {obj.name}: at most {ca.fringe_px_at_corner():.2f} px at "
                             "the corner, within the measurement's uncertainty. Nothing stored.", "success")
+                return
+            if self.sim_source is not None:
+                self.notify(f"Colour fringes of {obj.name}: red scale {ca.scale_r:.5f}, blue {ca.scale_b:.5f}, up "
+                            f"to {ca.fringe_px_at_corner():.2f} px at the corner (simulator active: not stored).",
+                            "success")
                 return
             cal = self.store.get(obj)
             cal.lateral_ca[f"{ca.size[0]}x{ca.size[1]}"] = ca.to_json()
@@ -1794,7 +1822,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(600, self, self._auto_exposure_step)
 
     def _auto_exposure_step(self):
-        if (not getattr(self, "_ae_active", False) or not isinstance(self.source, CameraSource)
+        if (getattr(self, "_closing", False) or not getattr(self, "_ae_active", False)
+                or not isinstance(self.source, CameraSource)
                 or self.engine.source_generation != getattr(self, "_ae_gen", -1)):
             self._ae_active = False
             self.btn_autoexp_once.setEnabled(isinstance(self.source, CameraSource))
@@ -1864,7 +1893,7 @@ class MainWindow(QMainWindow):
 
     def _bracket_step(self):
         b = getattr(self, "_brk", None)
-        if b is None:
+        if b is None or getattr(self, "_closing", False):
             return
         if self.engine.source_generation != b["gen"] or not isinstance(self.source, CameraSource):
             self._bracket_end("the camera changed")
@@ -1900,13 +1929,16 @@ class MainWindow(QMainWindow):
 
     def _exposure_series(self, n: int) -> list[int]:
         lo, hi = self.source.exposure_range()
+        lo = max(1, int(lo))
+        hi = max(lo, int(hi))
         return sorted({round(float(v)) for v in np.geomspace(lo, hi, n)})
 
     def _toggle_distortion(self):
         if self.engine._dist_req is not None:
-            self.engine.cancel_distortion_estimate()
+            self.engine.cancel_distortion_estimate("cancelled")
             self.btn_measure_dist.setText("Measure lens distortion")
             return
+        self._dist_status_shown = None
         self.engine.start_distortion_estimate()
         self.btn_measure_dist.setText("Cancel distortion measurement")
         self.notify("Pan the specimen slowly in two directions over 2-3 field widths.")
@@ -1916,6 +1948,10 @@ class MainWindow(QMainWindow):
         if p is not None and not p["ready"]:
             self.lbl_job.setText(f"Lens distortion: {p['pairs']} frame pairs, {p['matches']} matches"
                                  + (f" · still needs: {'; '.join(p['missing'])}" if p["missing"] else ""))
+        elif self.engine.distortion_status and self.engine.distortion_status != getattr(self, "_dist_status_shown", None):
+            self._dist_status_shown = self.engine.distortion_status
+            self.btn_measure_dist.setText("Measure lens distortion")
+            self.notify(self.engine.distortion_status, "warning")
         got = self.engine.take_distortion_estimator()
         if got is None:
             return
@@ -1927,13 +1963,17 @@ class MainWindow(QMainWindow):
             if isinstance(r, str):
                 self.notify(f"{obj_name}: {r}. Nothing stored.", "success")
                 return
+            kind = "barrel" if r.corner_displacement_px < 0 else "pincushion"
+            if self.sim_source is not None:
+                self.notify(f"{obj_name}: {kind} distortion, {abs(r.corner_displacement_px):.2f} ± {r.corner_u_px:.2f} px "
+                            f"at the field corner (match residual {r.residual_before_px:.2f} → {r.residual_after_px:.2f} px). "
+                            "Simulator active: not stored.", "success")
+                return
             cal = self.store.get(obj_name)
             cal.distortion[f"{shape[1]}x{shape[0]}"] = {**r.model.to_json(), "corner_u_px": r.corner_u_px,
                                                         "date": today()}
             self.store.touch(obj_name)
-            if self.sim_source is None:
-                self.store.save()
-            kind = "barrel" if r.corner_displacement_px < 0 else "pincushion"
+            self.store.save()
             self.notify(f"{obj_name}: {kind} distortion, {abs(r.corner_displacement_px):.2f} ± {r.corner_u_px:.2f} px "
                         f"at the field corner (match residual {r.residual_before_px:.2f} → {r.residual_after_px:.2f} px)."
                         " Removed from the frames the mosaic stitches from now on.", "success")
@@ -1941,9 +1981,10 @@ class MainWindow(QMainWindow):
 
     def _toggle_readout(self):
         if self.engine.readout_progress() is not None:
-            self.engine.cancel_readout_estimate()
+            self.engine.cancel_readout_estimate("cancelled")
             self.btn_measure_ro.setText("Measure rolling shutter")
             return
+        self._ro_status_shown = None
         self.engine.start_readout_estimate()
         self.btn_measure_ro.setText("Cancel rolling-shutter measurement")
         self.notify("Hold still, then pan fast and stop, several times, in X and in Y.")
@@ -1953,6 +1994,10 @@ class MainWindow(QMainWindow):
         p = self.engine.readout_progress()
         if p is not None:
             self.lbl_job.setText(f"Rolling shutter: {p[0]}/{p[1]} pairs of a still and a fast-pan frame")
+        elif self.engine.readout_status and self.engine.readout_status != getattr(self, "_ro_status_shown", None):
+            self._ro_status_shown = self.engine.readout_status
+            self.btn_measure_ro.setText("Measure rolling shutter")
+            self.notify(self.engine.readout_status, "warning")
         got = self.engine.take_readout_pairs()
         if got is None:
             return
@@ -2010,12 +2055,17 @@ class MainWindow(QMainWindow):
         def done(m):
             theory = obj.psf_sigma_px(um)
             m["date"] = today()
-            cal.measured_psf[f"{w}x{h}"] = {k: m[k] for k in ("psf_sigma_px", "mtf50_cyc_per_px", "angle_deg", "snr",
-                                                                "date")}
-            self.store.touch(obj)
-            if self.sim_source is None:
-                self.store.save()
             lp = edgemtf.mtf50_to_lp_per_mm(m["mtf50_cyc_per_px"], um)
+            if self.sim_source is not None:
+                self.notify(f"{obj.name}: MTF50 {m['mtf50_cyc_per_px']:.3f} cycles/pixel ({lp:.0f} lp/mm at {um:.3g} µm/px, "
+                            f"{lat} scale), blur σ {m['psf_sigma_px']:.2f} px against {theory:.2f} px for a perfect "
+                            f"NA {obj.na:.2f} objective (simulator active: not stored).", "success")
+                return
+            entry = {k: (v if not isinstance(v, (int, float)) or math.isfinite(v) else None)
+                     for k, v in ((k, m[k]) for k in ("psf_sigma_px", "mtf50_cyc_per_px", "angle_deg", "snr", "date"))}
+            cal.measured_psf[f"{w}x{h}"] = entry
+            self.store.touch(obj)
+            self.store.save()
             self.notify(f"{obj.name}: MTF50 {m['mtf50_cyc_per_px']:.3f} cycles/pixel ({lp:.0f} lp/mm at {um:.3g} µm/px, "
                         f"{lat} scale), blur σ {m['psf_sigma_px']:.2f} px against {theory:.2f} px for a perfect "
                         f"NA {obj.na:.2f} objective. Used for sharpening from now on.", "success")
@@ -3978,6 +4028,10 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self, self._fit_left_dock)
 
     def closeEvent(self, ev):
+        self._closing = True
+        self._brk = None
+        self._ca_req = None
+        self._ae_active = False
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("state", self.saveState())
         self.timer.stop()

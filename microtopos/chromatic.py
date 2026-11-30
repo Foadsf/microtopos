@@ -136,8 +136,12 @@ class LateralCA:
         same field scaled (more than half a pixel off on the short side). Scales are unchanged, shifts scale by
         width / measured width (pixel centres: x' = k (x + 1/2) - 1/2, so the frame centre maps to the centre)."""
         w0, h0 = self.size
+        if width <= 0 or height <= 0:
+            raise ValueError(f"{width}x{height} px is not a valid image size")
         k = width / w0
-        if width <= 0 or height <= 0 or abs(h0 * k - height) > 0.5 or abs(height / h0 * w0 - width) > 0.5:
+        # Rounding to an integer pixel on the short side can project to > 0.5 px on the long side by w0 / h0.
+        short_err = abs(h0 * k - height) if w0 >= h0 else abs(w0 * (height / h0) - width)
+        if short_err > 0.5:
             raise ValueError(f"{width}x{height} px is not {w0}x{h0} px scaled (aspect ratio differs); "
                              "measure the aberration in that capture mode")
         def sc(v):
@@ -155,10 +159,15 @@ class LateralCA:
     @classmethod
     def from_json(cls, text: str) -> LateralCA:
         d = json.loads(text)
+        if not isinstance(d, dict):
+            raise TypeError("not a LateralCA JSON object")
         d.pop("model", None)
         pairs = ("size", "shift_r", "shift_b", "u_shift_r", "u_shift_b", "rotation_mrad", "u_rotation_mrad")
         for k in pairs:
-            d[k] = tuple(d[k])
+            v = d[k]
+            if not isinstance(v, (list, tuple)) or len(v) != 2:
+                raise ValueError(f"LateralCA field {k!r} must be a 2-element sequence")
+            d[k] = tuple(v)
         d["size"] = (int(d["size"][0]), int(d["size"][1]))
         return cls(**d)
 

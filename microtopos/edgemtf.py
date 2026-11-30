@@ -159,6 +159,8 @@ def _row_centroids(d: np.ndarray, a: float, b: float, hw: float):
 def _esf(dist: np.ndarray, val: np.ndarray, half: float):
     """Bin (dist, val) into 1/OVERSAMPLE-px bins over [-half, half]; value interpolated to the bin centres."""
     nb = math.floor(half / BIN_PX)
+    if nb < 1:
+        return np.empty(0, np.float64), None, np.empty(0, np.int64)
     edges = np.arange(-nb, nb + 1) * BIN_PX
     centres = (edges[:-1] + edges[1:]) / 2
     sel = (dist >= edges[0]) & (dist < edges[-1])
@@ -180,8 +182,12 @@ def _fit_sigma(x: np.ndarray, lsf: np.ndarray, c: float, s: float, guess: float)
         amp, x0, sg, base = q
         return amp * lsf_model(x - x0, math.sqrt(sg * sg + extra), c, s) + base - lsf
 
-    x0g = float((x * lsf).sum() / lsf.sum())
-    q0 = [float(lsf.sum() * BIN_PX), x0g, max(guess, 0.3), 0.0]
+    lsf_sum = float(lsf.sum())
+    if not np.isfinite(lsf_sum) or lsf_sum <= 0:
+        raise ValueError("no usable edge peak in the line spread function")
+    x0g = float((x * lsf).sum() / lsf_sum)
+    sg0 = float(np.clip(guess if np.isfinite(guess) else 1.0, 0.3, 99.0))
+    q0 = [lsf_sum * BIN_PX, x0g, sg0, 0.0]
     r = least_squares(res, q0, bounds=([0.0, x0g - 3, 0.0, -np.inf], [np.inf, x0g + 3, 100.0, np.inf]))
     return float(r.x[2]), float(r.x[1])
 
@@ -278,9 +284,14 @@ def measure_edge(img: np.ndarray, roi=None, saturation: float | None = None) -> 
         tot = lsf0.sum()
         if tot <= 0:
             break
-        mu = (xx * lsf0).sum() / tot
+        mu = float((xx * lsf0).sum() / tot)
         core = np.abs(xx - mu) <= 8.0
-        var = max(float(((xx - mu) ** 2 * lsf0)[core].sum() / lsf0[core].sum()), 0.1)
+        core_sum = float(lsf0[core].sum())
+        if not np.isfinite(mu) or not np.isfinite(core_sum) or core_sum <= 0:
+            break
+        var = float(((xx - mu) ** 2 * lsf0)[core].sum() / core_sum)
+        if not np.isfinite(var) or var < 0.1:
+            var = 0.1
         hw = float(np.clip(3.0 * math.sqrt(var) / cth + 2.0, 4.0, 0.45 * w))
 
     # straightness
@@ -331,7 +342,12 @@ def measure_edge(img: np.ndarray, roi=None, saturation: float | None = None) -> 
             raise ValueError("no edge: the edge spread function does not rise")
         mu = float((lx * lsf).sum() / tot)
         core = np.abs(lx - mu) <= max(6.0, half / 3)
-        var = max(float(((lx - mu) ** 2 * lsf)[core].sum() / lsf[core].sum()), BIN_PX ** 2)
+        core_sum = float(lsf[core].sum())
+        if not np.isfinite(mu) or not np.isfinite(core_sum) or core_sum <= 0:
+            raise ValueError("no single clean edge in the ROI (another edge or feature sits inside the window)")
+        var = float(((lx - mu) ** 2 * lsf)[core].sum() / core_sum)
+        if not np.isfinite(var) or var < BIN_PX ** 2:
+            var = BIN_PX ** 2
         sig, x0 = _fit_sigma(lx[core], lsf[core], cth, sth, math.sqrt(var))
         return centres, esf, lx, lsf, sig, x0
 

@@ -28,6 +28,16 @@ TIP: Turning evenly matters more than turning slowly. Until Z is calibrated, hei
 
 == Reading the result
 
+=== Working from an existing acquisition
+
+* *File → Open recording* opens a MicroTopos folder containing `frames.json`. Playback starts in Live, where you can pause, step or seek. Pick the simulator or camera in step 1 to switch back.
+* *File → Run batch analysis* reads the recording in manifest order regardless of playback speed. Select the objective and focus/filter settings first, then choose the recording and an empty output folder. The batch uses the CPU with one reconstruction worker. It writes `batch.json` with the frame counts and manifest checksum, plus a report and height TIFF per reconstructed sweep. GUI batch heights use camera-frame units and nominal lateral scale. The CLI accepts explicit scales.
+* *File → Import TIFF / OME-TIFF Z stack* accepts a single series of at least seven grayscale 8- or 16-bit unsigned planes. Select the objective, confirm that the pages represent successive Z planes, and enter the square pixel size in µm/px. For uniform spacing, enter the signed step in µm/page. Use a negative step if the Z coordinate decreases through the file. OME physical pixel sizes and Z spacing prefill the dialog. When the OME file provides a physical Z position for every plane, MicroTopos uses those coordinates, including unequal spacings.
+
+Imported stacks go through the same focus reconstruction as live sweeps and appear in Height, All-in-focus and Report. The report identifies coordinates supplied by the file or operator. Time series, colour or multichannel images and unequal X/Y pixel sizes require conversion to a scalar square-pixel stack before import.
+
+=== Viewing the reconstructed surface
+
 Reconstruction runs in the background; on a laptop a 1080p sweep takes about 3–5 seconds. You can keep working meanwhile. The program does not switch tabs; a notice tells you when the map is ready.
 
 image::tab-height.png[The Height tab: form-removed, filtered height with colour scale and a profile]

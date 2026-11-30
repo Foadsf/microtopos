@@ -479,6 +479,50 @@ def _step(res):
     return float(np.nanmedian(right) - np.nanmedian(left))
 
 
+def check_virtual_instrument(seed):
+    """Three known terraces imaged with an analytic contrast envelope, independently of MicroTopos optics."""
+    import tifffile
+
+    from .tiff_stack import inspect_stack, reconstruct_stack
+
+    rng = np.random.default_rng(seed)
+    truth_um = np.array([9.0, 10.25, 11.5])
+    target = np.repeat(truth_um, 48)[None, :]
+    texture = rng.uniform(-1, 1, (72, target.size))
+    # A descending stage sweep with deliberately unequal spacings and a nonzero Z origin.
+    positions = np.linspace(13.5, 7., 28) + .035 * np.sin(np.arange(28))
+    frames = np.array([32000 + 28000 * texture * np.exp(-.5 * ((z - target) / .8) ** 2)
+                       + rng.normal(0, 8, texture.shape) for z in positions], dtype=np.uint16)
+    obj = _obj("10x / 0.25")
+    rois = [np.s_[16:-16, x + 14:x + 34] for x in (0, 48, 96)]
+    rows = []
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "terraces.ome.tif"
+        for factor in (1., 1.05):
+            metadata = {"axes": "ZYX", "PhysicalSizeX": 800., "PhysicalSizeXUnit": "nm",
+                        "PhysicalSizeY": .8, "PhysicalSizeYUnit": "µm",
+                        "Plane": {"PositionZ": (positions * 1000 * factor).tolist(),
+                                  "PositionZUnit": ["nm"] * len(positions)}}
+            tifffile.imwrite(path, frames, metadata=metadata, photometric="minisblack")
+            info = inspect_stack(path)
+            result = reconstruct_stack(path, info, info.pixel_um, None, obj, zstack.ZSettings(workers=1))
+            heights = result["height"]
+            measured = np.array([np.nanmedian(heights[roi]) for roi in rois])
+            errors = np.abs(measured - truth_um)
+            if factor == 1.:
+                coverage = min(np.isfinite(heights[roi]).mean() for roi in rois)
+                rows.extend([
+                    ("virtual instrument: terrace elevations (µm)", seed, ", ".join(f"{v:.3f}" for v in measured),
+                     "9.00, 10.25, 11.50 ±0.04 µm", np.all(errors <= .04)),
+                    ("virtual instrument: worst terrace coverage", seed, f"{coverage:.2%}", ">= 95%", coverage >= .95),
+                ])
+            else:
+                step = measured[-1] - measured[0]
+                rows.append(("virtual instrument control: 5% Z encoder gain error", seed, f"{step:.4f} µm",
+                             "outside 2.50 ±0.06 µm", np.isfinite(step) and abs(step - 2.5) > .06))
+    return rows
+
+
 def check_signed_z(seed):
     """Signed height and spacing: known z up and down, a hand sweep with the direction stated, the same frames
     reversed, and every other frame kept (thinning) must all give the true +1.6 um step. Without a stated
@@ -778,7 +822,7 @@ def check_real_recording(folder: str) -> list:
     return rows
 
 
-CHECKS = [check_conventions, check_focus_measures, check_registration, check_sff,
+CHECKS = [check_conventions, check_focus_measures, check_registration, check_sff, check_virtual_instrument,
           lambda s: check_sff(s, "10x / 0.25"), check_hand_sweep, check_reversal, check_textureless,
           check_state_machine, check_objective_change, check_fast_pan, check_mosaic, check_mosaic_jump, check_height_mosaic,
           check_superres]

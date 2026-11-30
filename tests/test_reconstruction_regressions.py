@@ -98,12 +98,6 @@ def _single_pass_with_end_layer(seed, n, w, gain, layer, decay, at_end, noise):
     return tiles * np.exp(noise * rng.normal(size=tiles.shape))
 
 
-# Single passes that find_reversal still takes for a turnaround (strict: a fix turns them red, so the entry goes with
-# the fix). Both score under BOUNDARY_PEAK_MIRROR_MAX at or past the end midpoint; see its comment.
-KNOWN_FALSE_TURNAROUNDS = {
-    "n39-layer1.7": "accepted at frame 30 (end midpoint 29.5), mirror/travel 0.46",
-    "n40-layer0.5": "accepted at frame 31 (end midpoint 30.0), mirror/travel 0.43",
-}
 SINGLE_PASSES = {
     # found by shrinking a random failure: accepted at frame 12, six frames before the end midpoint 18, which is a
     # lower bound of any turnaround that ends near focus; the search now stays within the midpoint tolerance of it
@@ -120,8 +114,7 @@ SINGLE_PASSES = {
 }
 
 
-@pytest.mark.parametrize("case", [pytest.param(k, marks=[pytest.mark.xfail(strict=True, reason=KNOWN_FALSE_TURNAROUNDS[k])]
-                                               if k in KNOWN_FALSE_TURNAROUNDS else []) for k in SINGLE_PASSES])
+@pytest.mark.parametrize("case", list(SINGLE_PASSES))
 def test_single_pass_with_a_decaying_end_layer_is_not_a_reversal(case):
     """Ground truth: one monotonic pass, so there is no turnaround to report."""
     assert sff.find_reversal(_single_pass_with_end_layer(*SINGLE_PASSES[case])) is None

@@ -294,10 +294,12 @@ class LiveEngine:
         with self._lock:
             self.sm.override = mode
 
-    def reset_mosaic(self, keep_insets: bool = False):
+    def reset_mosaic(self, keep_insets: bool = False, *, snapshot: bool = False):
         """Start a new mosaic; with keep_insets the insets are kept, placed in the new mosaic's coordinates."""
         with self._lock:
+            previous = self.mosaic.to_state_arrays() if snapshot else None
             self._restart_mosaic(keep_insets, self.objective)
+            return previous
 
     def _preview_um(self, obj: Objective, shape) -> float:
         """Lateral scale of a live preview of `shape` with `obj`: the calibration's, else nominal."""

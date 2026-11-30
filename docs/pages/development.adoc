@@ -48,6 +48,8 @@ Every sweep carries the source id and generation, the mosaic generation, the obj
 
 The self-test renders a synthetic specimen with the same optics model the measurement relies on. Every instrument parameter is randomised per seed. It checks the pipeline against the known truth: 130 checks pass, 0 fail, and 30 are informational (measured 2026-11-05 on an i5-8365U laptop). The signed-step check uses a blur law that is independent of the optics model. `--json FILE` records every row, the thresholds and the versions.
 
+`microtopos-selftest --only virtual_instrument` checks an independent three-terrace target through OME-TIFF import and ordinary focus reconstruction. A closed-form contrast envelope places sharp texture at 9.00, 10.25 and 11.50 µm. The synthetic stage descends in unequal increments. Each terrace median must agree within 0.04 µm with at least 95% valid pixels in its interior. A second run deliberately misstates the Z encoder scale by 5% and must fall outside the 2.50 ±0.06 µm step tolerance. This measures software response to synthetic images. Physical instrument accuracy requires a reference artefact measured on that instrument.
+
 The gate itself is tested. Every verdict goes through one normalisation, so a NumPy `False` counts as a failure. A non-boolean verdict, an exception or an empty check is an error. The totals and the exit code come from the same records. A subprocess test makes sure an injected failing row exits 1.
 
 [cols="2,3",options="header"]

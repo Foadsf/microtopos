@@ -85,12 +85,8 @@ def _v4l2_is_capture(dev: str) -> bool:
     return True
 
 
-def camera_modes(info: CameraInfo) -> list[str]:
-    """Capture sizes ("WxH") the device offers for MJPG, largest first; MJPG is the format CameraSource requests.
-
-    Read from `v4l2-ctl --list-formats-ext` (Linux). A device that lists no MJPG contributes all of its sizes. When
-    the device cannot be asked (no v4l2-ctl, no device path, an error or an empty answer), SUPPORTED_RESOLUTIONS is
-    returned: those sizes are requests that the driver may round to a mode it has."""
+def camera_formats(info: CameraInfo) -> dict[str, list[str]]:
+    """FourCCs and discrete sizes advertised by this V4L2 capture node."""
     if info.path and shutil.which("v4l2-ctl"):
         try:
             out = subprocess.run(["v4l2-ctl", "-d", info.path, "--list-formats-ext"], capture_output=True, text=True,
@@ -111,13 +107,20 @@ def camera_modes(info: CameraInfo) -> list[str]:
                 size = f"{int(m.group(1))}x{int(m.group(2))}"
                 if size not in by_fmt.setdefault(fmt, []):
                     by_fmt[fmt].append(size)
-        sizes = by_fmt.get("MJPG") or sorted({s for v in by_fmt.values() for s in v})
-        if sizes:
-            def area(s: str) -> int:
-                w, h = s.split("x")
-                return int(w) * int(h)
-            return sorted(sizes, key=lambda s: (-area(s), s))
-    return list(SUPPORTED_RESOLUTIONS)
+        return by_fmt
+    return {}
+
+
+def camera_modes(info: CameraInfo, pixel_format="MJPG", formats=None) -> list[str]:
+    """The selected format's sizes, largest first. Default capture falls back to the driver's other modes."""
+    if formats is None:
+        formats = camera_formats(info)
+    sizes = formats.get(pixel_format)
+    if not sizes and pixel_format == "MJPG":
+        sizes = {s for v in formats.values() for s in v}
+    if not sizes:
+        return list(SUPPORTED_RESOLUTIONS) if pixel_format == "MJPG" else []
+    return sorted(sizes, key=lambda s: (-math.prod(map(int, s.split("x"))), s))
 
 
 def pick_resolution(modes: list[str], saved: str | None) -> str:
@@ -130,12 +133,11 @@ def pick_resolution(modes: list[str], saved: str | None) -> str:
 
 
 class V4L2Controls:
-    """Thin wrapper over `v4l2-ctl` for UVC controls and `gphoto2` for loopback DSLRs."""
+    """UVC controls exposed by the video node. A loopback DSLR is configured on the camera or externally."""
 
     def __init__(self, path: str):
         self.path = path
         self.available = bool(path) and shutil.which("v4l2-ctl") is not None
-        self.gphoto_available = shutil.which("gphoto2") is not None
         self._lock = threading.Lock()
         self.last_error: str | None = None
 
@@ -257,13 +259,16 @@ class FrameSource:
 
 
 class CameraSource(FrameSource):
-    """UVC / DirectShow / AVFoundation / loopback camera."""
+    """UVC / DirectShow / AVFoundation / loopback camera. Native Linux Y16 verified on simulated capture only."""
 
-    def __init__(self, info: CameraInfo, width: int = 1920, height: int = 1080, fps: int = 25):
+    def __init__(self, info: CameraInfo, width: int = 1920, height: int = 1080, fps: int = 25, *, pixel_format="MJPG"):
         super().__init__()
         self.info = info
         self.camera_name = info.name
         self.req = (width, height, fps)
+        if pixel_format not in ("MJPG", "Y16"):
+            raise ValueError(f"Unsupported capture pixel format: {pixel_format}")
+        self.pixel_format = pixel_format
         self.controls = V4L2Controls(info.path)
         self.readback: dict = {}
         # _ctrl_lock guards only the request (_want, _apply_pending) and the result (applied, applied_seq).
@@ -292,7 +297,7 @@ class CameraSource(FrameSource):
             cap = cv2.VideoCapture(self.info.index, cv2.CAP_ANY)
         if not cap.isOpened():
             raise RuntimeError(f"cannot open camera {self.info.name}")
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.pixel_format.ljust(4)))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.req[0])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.req[1])
         cap.set(cv2.CAP_PROP_FPS, self.req[2])
@@ -302,7 +307,23 @@ class CameraSource(FrameSource):
             "size": f"{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}",
             "fps_nominal": cap.get(cv2.CAP_PROP_FPS), "backend": cap.getBackendName(),
         }
+        if self.pixel_format == "Y16":
+            if self.readback["fourcc"] != "Y16" or not cap.set(cv2.CAP_PROP_CONVERT_RGB, 0):
+                cap.release()
+                raise RuntimeError("Driver did not negotiate native Y16 with RGB conversion disabled.")
+            self._native_shape = (int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+        else:
+            cap.set(cv2.CAP_PROP_CONVERT_RGB, int(self.readback["fourcc"] != "MJPG"))
         return cap
+
+    def _native_plane(self, raw):
+        """V4L2 Y16 is little-endian, one unsigned 16-bit sample per pixel."""
+        h, w = self._native_shape
+        if raw.dtype == np.uint16 and raw.shape == (h, w):
+            return raw
+        if raw.dtype == np.uint8 and raw.shape in ((h, 2*w), (h, w, 2), (1, 2*h*w), (2*h*w,)):
+            return np.ascontiguousarray(raw).view("<u2").reshape(h, w).astype(np.uint16, copy=False)
+        raise ValueError(f"Expected a {w}×{h} Y16 plane; driver delivered {raw.shape} {raw.dtype}.")
 
     def exposure_range(self) -> tuple[int, int] | None:
         """(min, max) of exposure_time_absolute in device units, when the driver reports it."""
@@ -418,7 +439,6 @@ class CameraSource(FrameSource):
         except RuntimeError as e:
             self.error = str(e)
             return
-        cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)  # ask for MJPEG bytes; decode here
         self.recording = False
         self.rec_writer = None
         t0, n, n_total = time.perf_counter(), 0, 0
@@ -432,7 +452,6 @@ class CameraSource(FrameSource):
                     time.sleep(1.0)
                     try:
                         cap = self.open()
-                        cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
                         n_total = 0  # re-apply exposure and sharpness on the reopened device
                     except RuntimeError:
                         pass
@@ -444,7 +463,15 @@ class CameraSource(FrameSource):
             if self._apply_pending or n_total == 0:
                 self._apply_now(cap)
             n_total += 1
-            if raw.ndim == 3:
+            jpeg = None
+            if self.pixel_format == "Y16":
+                try:
+                    frame = raw = self._native_plane(raw)
+                except ValueError as exc:
+                    self.error = str(exc)
+                    break
+                self.readback["delivery"] = "native Y16; 16-bit PNG recording"
+            elif raw.ndim == 3:
                 frame = raw
                 self.readback["delivery"] = "decoded by the backend"
             else:
@@ -454,6 +481,7 @@ class CameraSource(FrameSource):
                     del self.warnings[:-20]
                     continue
                 self.readback["delivery"] = "MJPEG bytes"
+                jpeg = raw.tobytes()
             w = self.rec_writer  # read once: Stop on the GUI thread may clear it meanwhile
             if self.recording and w is not None:
                 try:
@@ -463,7 +491,7 @@ class CameraSource(FrameSource):
                         self.rec_error = str(e)
                         self.stop_recording()
                         self.rec_error = str(e)
-            self._publish(frame, jpeg=raw.tobytes() if raw.ndim != 3 else None)
+            self._publish(frame, jpeg=jpeg)
             n += 1
             dt = time.perf_counter() - t0
             if dt > 1.0:

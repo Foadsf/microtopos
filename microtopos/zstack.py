@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime
 import math
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -159,6 +160,23 @@ def plan_strips(n: int, ph: int, pw: int, halo: int, avail: int | None, memory_f
                       "available; lower the processing width or sweep with fewer frames.")
 
 
+def disk_strip_plan(n, ph, pw, capture_shape, halo, workers, budget, count):
+    """Conservative array estimates for greyscale recording reconstruction, separate from OS/library overhead."""
+    h, w = capture_shape
+    # Source decode and full-resolution pyramids; global depth/metrology maps and registration workers;
+    # sequence metadata including the direction detector's 6x6 tile histories.
+    fixed = 96 * h * w + (256 + 64 * max(1, workers)) * ph * pw + 4096 * count
+    # Float focus/aligned/log volumes, differences, median/percentile copies and weight conversion.
+    max_rows = (budget - fixed) // (32 * n * pw)
+    if max_rows >= ph:
+        return 1
+    core = max_rows - 2 * halo
+    if core < 1:
+        raise MemoryError("Working memory budget is too small for capture-resolution fusion and one focus strip "
+                          "with its filter halo. Increase the budget or reduce the capture/processing resolution.")
+    return math.ceil(ph / core)
+
+
 def hand_sweep_z(positions: np.ndarray, keep: np.ndarray) -> np.ndarray:
     """Coordinate of each kept frame: source frames travelled since the first one, pauses excluded.
 
@@ -179,7 +197,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
                 z_unit: str, z_um_per_frame: float | None = None, settings: ZSettings | None = None,
                 progress=None, cancelled=None, sample_pos: np.ndarray | None = None,
                 z_sign: int | None = None,
-                color_frames: list[np.ndarray] | None = None) -> dict:
+                color_frames: list[np.ndarray] | None = None, *, scratch_file=None, working_bytes=None) -> dict:
     """frames: radiometrically corrected luma (uint8 or float32), all the same size; um_per_px is THEIR pixel size.
 
     z_labels: physical z per frame (simulator ground truth or a motorised drive), or None for a hand sweep.
@@ -212,8 +230,6 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     if len(frames) == 0:
         raise ValueError("empty sweep")
     H, W = frames[0].shape
-    if any(fr.shape != (H, W) for fr in frames):
-        raise ValueError("frames of a sweep must all have the same size")
     if z_labels is not None and len(z_labels) != len(frames):
         raise ValueError(f"{len(z_labels)} z labels for {len(frames)} frames")
     if color_frames is not None and len(color_frames) != len(frames):
@@ -233,8 +249,21 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     step("segment", 0.02, "Analysing sweep direction...")
     small_w = 320
     sw, sh = small_w, round(H * small_w / W)
-    tiles = np.array([tile_scores(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32), grid=6)
-                      for fr in frames])
+    if scratch_file is not None:
+        if color_frames is not None:
+            raise ValueError("Disk workspace supports greyscale reconstruction only.")
+        available = available_memory_bytes()
+        budget = min(working_bytes, int(available * st.memory_fraction)) if available is not None else working_bytes
+        if 4096 * len(frames) + 32 * sw * sh + 32 * H * W > budget:
+            raise MemoryError("Working memory budget is too small for recording decode and sweep segmentation.")
+    tiles = np.empty((len(frames), 36), np.float32)
+    for k, fr in enumerate(frames):
+        check_cancel()
+        if fr.shape != (H, W):
+            raise ValueError("frames of a sweep must all have the same size")
+        tiles[k] = tile_scores(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32),
+                               grid=6).ravel()
+    del fr
     n_in = len(frames)
     reversal_at = None
     if z_labels is not None:
@@ -288,7 +317,12 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     window = objective.focus_window_px(um_proc)
     psf_px = objective.psf_sigma_px(um_proc)
     halo = strip_halo_rows(st.measure, window, psf_px)
-    n_strips = plan_strips(n, ph, pw, halo, available_memory_bytes(), st.memory_fraction, st.allow_tiling)
+    if scratch_file is None:
+        n_strips = plan_strips(n, ph, pw, halo, available_memory_bytes(), st.memory_fraction, st.allow_tiling)
+    else:
+        n_strips = disk_strip_plan(n, ph, pw, (H, W), halo, st.workers, budget, n_in)
+        if shutil.disk_usage(os.path.dirname(scratch_file.name)).free < 2 * n * ph * pw:
+            raise OSError("Insufficient scratch disk space for fusion weights.")
     done("segment")
 
     # 2 ---- registration at processing resolution -------------------------------------------------------
@@ -299,7 +333,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         r[...] = cv2.resize(frames[idx[k]], (pw, ph), interpolation=cv2.INTER_AREA)
         return r
 
-    if n_strips == 1:
+    if n_strips == 1 and scratch_file is None:
         proc = np.empty((n, ph, pw), np.float32)
         for k in range(n):
             proc[k] = proc_frame(k)
@@ -339,7 +373,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     ran = set()
     edf_proc = np.zeros((ph, pw), np.float32)
 
-    if n_strips == 1:
+    if n_strips == 1 and scratch_file is None:
         aligned = np.empty_like(proc)
         for k in range(n):
             warp_to_reference(proc[k], warps[k], out=aligned[k])
@@ -374,7 +408,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         z_raw = np.empty((ph, pw), np.float32)
         conf = np.empty((ph, pw), np.float32)
         peak_idx = np.empty((ph, pw), np.int32)
-        wts16 = np.empty((n, ph, pw), np.uint16)
+        wts16 = np.empty((n, ph, pw), np.uint16) if scratch_file is None else None
         fwhm_samples = []
         for rows in np.array_split(np.arange(ph), n_strips):
             y0, y1 = int(rows[0]), int(rows[-1]) + 1
@@ -396,7 +430,14 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
             w = sff.softmax_weights_inplace(fv[:, core])
             for k in range(n):
                 edf_proc[y0:y1] += w[k] * aligned[k, core]
-            wts16[:, y0:y1] = np.clip(np.rint(w * 65535.0), 0, 65535).astype(np.uint16)
+            for j in range(n):
+                weights = np.clip(np.rint(w[j] * 65535.0), 0, 65535).astype(np.uint16)
+                if scratch_file is None:
+                    wts16[j, y0:y1] = weights
+                else:
+                    scratch_file.seek(2 * (j * ph + y0) * pw)
+                    if scratch_file.write(weights) != weights.nbytes:
+                        raise OSError("Short write of fusion weights.")
             z_fit[y0:y1], z_raw[y0:y1], conf[y0:y1], peak_idx[y0:y1] = (sfit.z, sfit.z_raw, sfit.confidence,
                                                                           sfit.peak_index)
             fwhm_samples.append(sfit.fwhm_z_samples)
@@ -408,7 +449,12 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         step("depth", 0.5, "Fitting depth and confidence...")
 
         def wts_of(j: int) -> np.ndarray:
-            return wts16[j].astype(np.float32) * np.float32(1.0 / 65535.0)
+            if scratch_file is None:
+                plane = wts16[j]
+            else:
+                scratch_file.seek(2 * j * ph * pw)
+                plane = np.fromfile(scratch_file, np.uint16, count=ph * pw).reshape(ph, pw)
+            return plane.astype(np.float32) * np.float32(1.0 / 65535.0)
 
     fit.z[~support] = np.nan
     fit.confidence[~support] = 0.0

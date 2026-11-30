@@ -10,6 +10,7 @@ import platform
 import shutil
 import struct
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
@@ -21,20 +22,27 @@ class ExportError(OSError):
     pass
 
 
-def _atomic_bytes(path: Path | str, data: bytes) -> Path:
-    """Write to a temporary file next to the target and rename it into place (no half-written files)."""
+@contextmanager
+def _atomic_output(path: Path | str):
+    """Write beside the destination and replace it only after flushing the complete output."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
-            f.write(data)
+            yield f
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
-    return path
+
+
+
+def _atomic_bytes(path: Path | str, data: bytes) -> Path:
+    with _atomic_output(path) as f:
+        f.write(data)
+    return Path(path)
 
 
 def _png_bytes(img: np.ndarray) -> bytes:
@@ -297,7 +305,8 @@ def write_report_bundle(folder: Path | str, result: dict, versions: dict) -> lis
         shutil.rmtree(stage, ignore_errors=True)
 
 
-SESSION_SCHEMA = 2
+SESSION_SCHEMA = 3
+SINGLE_RESULT_SCHEMA = 2
 # height_reconstructed: the height before the user's height tools (levelling, exclusions listed in height_tools), so
 # "Reset height tools" works on an opened session. Optional within schema 2: files written before it was stored open
 # with their edited height and no reset (the window says why); older programs ignore the extra array.
@@ -309,31 +318,46 @@ MOSAIC_ARRAYS_KEY = "mosaic_arrays"
 _LIMIT_PX = 400_000_000  # refuse absurd arrays from a damaged or foreign file before touching the UI
 
 
-def save_session(path: Path | str, result: dict | None, settings: dict, extra: dict | None = None) -> None:
-    """Schema-2 session: the result's original arrays (incl. the processing EDF and filtered surface), all scalars
+def save_session(path: Path | str, result: dict | None, settings: dict, extra: dict | None = None,
+                 *, history: list[dict] | None = None) -> None:
+    """Single-result session (schema 2), or a complete workspace when history is supplied (schema 3).
+
+    Stores the original arrays (including processing EDF and filtered surface), scalars
     and warnings, settings, and optionally a mosaic (keyframes, edges, patches, insets). `result` may be None for
     a mosaic-only session; a Mosaic instance is passed via result["mosaic"] (or extra["mosaic"]). A mosaic that
     another thread is still tracking is passed as the (meta, arrays) snapshot taken under its lock
     (LiveEngine.mosaic_state()): a Mosaic instance is serialized here, on the calling thread."""
     from .mosaic import Mosaic
 
+    selected = result
     result = dict(result or {})
     result.update(extra or {})
     mosaic = result.pop("mosaic", None)
     if mosaic is not None and not isinstance(mosaic, (Mosaic, tuple)):
         raise ExportError("result['mosaic'] must be a Mosaic instance or its (meta, arrays) state")
-    arrays = {k: result[k] for k in SESSION_ARRAYS if isinstance(result.get(k), np.ndarray)}
-    meta = {k: _jsonable(v) for k, v in result.items() if not isinstance(v, np.ndarray)}
-    blob = {"schema": SESSION_SCHEMA, "result": meta, "settings": _jsonable(settings),
+    arrays = {}
+
+    def pack(entry, prefix):
+        names = [k for k, v in entry.items() if isinstance(v, np.ndarray)]
+        arrays.update({prefix + k: entry[k] for k in names})
+        return {"fields": _jsonable(entry), "arrays": names}
+
+    active = pack(result, "")
+    blob = {"schema": SINGLE_RESULT_SCHEMA, "result": active["fields"], "settings": _jsonable(settings),
             "has_result": "height" in arrays}
+    if history is not None:
+        index = next((i for i, entry in enumerate(history) if entry is selected), None)
+        if (history and index is None) or (not history and selected is not None):
+            raise ValueError("the selected result must belong to the session history")
+        entries = [None if i == index else pack(entry, f"entry_{i}_") for i, entry in enumerate(history)]
+        blob.update(schema=SESSION_SCHEMA, selected=index, entries=entries, active_arrays=active["arrays"])
     if mosaic is not None:
         mmeta, marrays = mosaic if isinstance(mosaic, tuple) else mosaic.to_state_arrays()
         blob[MOSAIC_META_KEY] = mmeta
         blob[MOSAIC_ARRAYS_KEY] = sorted(marrays)
         arrays.update({MOSAIC_ARRAY_PREFIX + k: v for k, v in marrays.items()})
-    buf = io.BytesIO()
-    np.savez_compressed(buf, __meta__=np.array(json.dumps(blob, allow_nan=False)), **arrays)
-    _atomic_bytes(path, buf.getvalue())
+    with _atomic_output(path) as f:
+        np.savez_compressed(f, __meta__=np.array(json.dumps(blob, allow_nan=False)), **arrays)
 
 
 def load_session(path: Path | str) -> tuple[dict, dict]:
@@ -343,37 +367,60 @@ def load_session(path: Path | str) -> tuple[dict, dict]:
     filtered surface, and result["migrated"] lists what the caller has to recompute. When the file contains a
     saved mosaic, result["mosaic"] holds the reconstructed Mosaic (tracking can continue from it).
     """
+    result, settings, _ = load_workspace(path)
+    return result, settings
+
+
+def load_workspace(path: Path | str) -> tuple[dict, dict, list[dict] | None]:
+    """Return the selected result, settings and ordered history (None for single-result legacy files)."""
     from .mosaic import Mosaic
 
     with np.load(path, allow_pickle=False) as z:
         if "__meta__" not in z.files:
             raise ValueError("not a MicroTopos session")
         meta = json.loads(str(z["__meta__"]))
-        result = dict(meta.get("result", {}))
-        marrays = {}
-        for k in SESSION_ARRAYS:
-            if k in z.files:
-                a = z[k]
-                if a.size > _LIMIT_PX:
-                    raise ValueError(f"array {k} is too large ({a.shape})")
-                result[k] = a
+        schema = int(meta.get("schema", 1))
+        if schema > SESSION_SCHEMA:
+            raise ValueError(f"session schema {schema} is newer than this program supports ({SESSION_SCHEMA})")
+
+        def read_array(name):
+            a = z[name]
+            if a.size > _LIMIT_PX:
+                raise ValueError(f"array {name} is too large ({a.shape})")
+            return a
+
+        def unpack(fields, names, prefix=""):
+            entry = dict(fields)
+            entry.update({k: read_array(prefix + k) for k in names})
+            entry["session_schema"] = schema
+            entry["migrated"] = [k for k in ("edf_proc", "sl_surface") if "height" in entry and k not in entry]
+            _validate_session_result(entry)
+            return entry
+
+        names = meta["active_arrays"] if schema == 3 else [k for k in SESSION_ARRAYS if k in z.files]
+        result = unpack(meta.get("result", {}), names)
+        history = None
+        if schema == 3:
+            entries, index = meta["entries"], meta["selected"]
+            if entries:
+                if type(index) is not int or not 0 <= index < len(entries):
+                    raise ValueError("invalid selected result index")
+            elif index is not None or "height" in result:
+                raise ValueError("inconsistent empty session history")
+            history = [result if i == index else unpack(item["fields"], item["arrays"], f"entry_{i}_")
+                       for i, item in enumerate(entries)]
+            if any("height" not in entry for entry in history):
+                raise ValueError("session history entry has no height map")
         if MOSAIC_META_KEY in meta:
-            for name in meta.get(MOSAIC_ARRAYS_KEY, []):
-                key = MOSAIC_ARRAY_PREFIX + name
-                if key in z.files:
-                    a = z[key]
-                    if a.size > _LIMIT_PX:
-                        raise ValueError(f"array {key} is too large ({a.shape})")
-                    marrays[name] = a
-    schema = int(meta.get("schema", 1))
-    if schema > SESSION_SCHEMA:
-        raise ValueError(f"session schema {schema} is newer than this program supports ({SESSION_SCHEMA})")
-    result["session_schema"] = schema
-    result["migrated"] = [k for k in ("edf_proc", "sl_surface") if "height" in result and k not in result]
+            marrays = {name: read_array(MOSAIC_ARRAY_PREFIX + name) for name in meta[MOSAIC_ARRAYS_KEY]}
     if MOSAIC_META_KEY in meta:
         mosaic = Mosaic()
         mosaic.load_state_arrays(meta[MOSAIC_META_KEY], marrays)
         result["mosaic"] = mosaic
+    return result, meta.get("settings", {}), history
+
+
+def _validate_session_result(result):
     if "height" in result:
         h = result["height"]
         if h.ndim != 2:
@@ -391,7 +438,6 @@ def load_session(path: Path | str) -> tuple[dict, dict]:
             raise ValueError("missing height unit")
         from . import units
         result["z_unit"] = units.canon(result["z_unit"])
-    return result, meta.get("settings", {})
 
 
 def export_height(path: Path | str, fmt: str, height: np.ndarray, um_per_px: float, z_unit: str,

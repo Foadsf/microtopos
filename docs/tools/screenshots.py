@@ -167,7 +167,12 @@ def main():
     shot("overview-light")
     w._toggle_theme()
     shot("overview-dark")
-    w.close()
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QMessageBox
+
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+        w.close()
     pump(app, 0.5)
 
 

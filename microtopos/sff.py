@@ -28,13 +28,9 @@ def monotonic_segments_from_z(z: np.ndarray, min_len: int = 5) -> list[tuple[int
 # sharp on another layer (dust, a cover slip) shows in every tile, so it needs the mirror evidence a peak inside the
 # sweep does not. Measured on simulated hand sweeps (seeds 10-25, 10x / 0.25 and 40x / 0.85, tremor on): true
 # turnarounds 0.08-0.39; the single passes with a decaying layer at either end of tests/test_reported_bugs.py B8
-# (30-300 % of the surface's contrast) 0.62-0.80. Not every such single pass scores that high: on synthetic tile
-# curves (36 tiles, 25-70 frames, focus gain 5-50, an end layer of 0.3-3 x the gain decaying over 1.5-6 frames)
-# 3 of 600 and 2 of 400 random draws still score 0.42-0.50 at or past the end midpoint and are accepted as a
-# turnaround (two are kept as strict known failures in tests/test_reconstruction_regressions.py); true turnarounds of
-# the same synthetic family score at most 0.12. find_optical_reversal searches every frame without peak evidence and
-# keeps its stricter 0.35.
-BOUNDARY_PEAK_MIRROR_MAX = 0.5
+# (30-300 % of the surface's contrast) 0.62-0.80. A weaker end layer can score as low as 0.42.
+# Use the gap between these simulated families; the end-peak classification is still an optical estimate.
+BOUNDARY_PEAK_MIRROR_MAX = 0.40
 
 
 def _mirror_travel(v: np.ndarray, t: int, cap: int) -> tuple[float, float]:

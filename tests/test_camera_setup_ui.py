@@ -83,3 +83,32 @@ def test_camera_step_describes_playback_and_switches_back_to_simulator(open_wind
     window.cmb_source.setCurrentIndex(0)
     assert window.demo_box.isVisible()
     assert window.lbl_readback.text() == "Simulator output 640×360"
+
+def test_stage_raster_button_writes_simulated_tile(open_window, tmp_path, monkeypatch):
+    import json
+    import time
+
+    factory = main_window.SimulatorSource
+    monkeypatch.setattr(main_window, "SimulatorSource",
+                        lambda seed, objective: factory(seed, objective, width=96, height=72))
+    monkeypatch.setattr(main_window.QFileDialog, "getExistingDirectory", lambda *_: str(tmp_path))
+    window = open_window(simulator_only=True)
+    assert not window.btn_raster.isEnabled()
+    window.btn_stg_connect.click()
+    until = time.monotonic() + 15
+    while not window.btn_raster.isEnabled() and time.monotonic() < until:
+        QTest.qWait(20)
+    assert window.btn_raster.isEnabled()
+    window.raster_rows.setValue(1)
+    window.raster_cols.setValue(1)
+    window.sp_stg_n.setValue(18)
+    window.btn_raster.click()
+    until = time.monotonic() + 90
+    while window.btn_raster.text() == "Cancel raster" and time.monotonic() < until:
+        QTest.qWait(20)
+    path, = tmp_path.glob("raster-*/raster.json")
+    manifest = json.loads(path.read_text())
+    assert manifest["status"] == "complete"
+    tile, = manifest["tiles"]
+    assert (tile["x_um"], tile["y_um"], tile["frames"]) == (0, 0, 18)
+    assert (path.parent / tile["folder"] / "height.tif").is_file()

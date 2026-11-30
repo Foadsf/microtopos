@@ -202,7 +202,7 @@ overlay, or heights alone; live camera box), All-in-focus (with grain boundaries
 experimental super-resolution), Height (height / raw / confidence, profile tool), 3D, Report.
 Exports: Gwyddion `.gsf`, 32-bit TIFF (NaN = no depth), binary STL (visualisation), each with a validity mask and
 a provenance JSON; report bundle (strict JSON, CSV, PNG, mask), written completely or not at all; versioned
-session files (schema 2), also for a mosaic alone.
+session files (schema 3) with the result history and current selection, also for a mosaic alone.
 
 ## Pipeline
 
@@ -289,9 +289,12 @@ Real specimen (`--real recordings/…`, texture and noise from the Bresser camer
 - The optional OpenCL focus measure matched the CPU (relative L2 1e-7) and was 4 % faster than the best CPU
   setting for one 960×540 frame on an Intel UHD 620 (i5-8365U laptop). That is not a measured end-to-end gain,
   so the CPU stays the default. CUDA, Vulkan, SYCL and NPU paths are not implemented.
-- The reconstruction holds the input frames in memory (one preallocated stack per stage and an admission check).
-  Strip-wise tiling bounds the working memory of the focus computation, but there is no spill to disk, so a very
-  long sweep can still exceed memory.
+- For a recording of one hand sweep, run `microtopos-batch RECORDING OUTDIR --single-sweep --working-mib 512`.
+  It reads greyscale planes from the original files, fits depth in horizontal strips and writes temporary fusion
+  weights in OUTDIR (two bytes per used frame per processing pixel). The report bundle and height TIFF go directly
+  in OUTDIR. The budget estimates reconstruction arrays; OS file cache, decoder/library overhead and report
+  encoding can increase process or system memory use. Smaller budgets increase repeated decoding. Live capture
+  and automatic multi-sweep detection retain their in-memory sweep buffers and thinning policy.
 - The GUI has not had a usability study, a keyboard-only walkthrough or native high-DPI checks; the offscreen smoke
   test drives it programmatically only. The window fits 1280×720 with both panels.
 

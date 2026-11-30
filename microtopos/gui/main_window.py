@@ -12,7 +12,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QLockFile, QObject, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -88,6 +88,7 @@ from ..objectives import resolve, resolve_result
 from ..stacking import stack_frames
 from ..stage import GrblStageDriver, SimulatedStageDriver, StageDriver, capture_z_sweep, list_serial_ports
 from ..superres import dwell_superres, max_useful_scale
+from . import inspection
 from .objectives_dialog import ObjectivesDialog
 from .theme import DARK, LIGHT, hex_rgb, stylesheet
 from .widgets import (
@@ -387,6 +388,14 @@ class MainWindow(QMainWindow):
         self.sr_result = None
         self.last_mosaic_version = -1
         self.history: list[dict] = []
+        self._session_revision = 0
+        self._saved_session = self._session_signature()
+        self._autosaved_session = None
+        self._autosave_job = None
+        recovery_root = Path(os.environ.get(SETTINGS_DIR_ENV, data_dir)) / "recovery"
+        self._recovery_path = recovery_root / f"workspace-{uuid.uuid4().hex}.npz"
+        self._recovery_lock = None
+        self._recovered_from = None
         self._result_t = -1e9
         self.loaded_mosaic = None
         self.current_hmosaic = None
@@ -419,6 +428,10 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(g)
         self.timer = QTimer(self, interval=66, timeout=self._tick)  # 15 Hz: above the camera's 12.5 fps
         self.timer.start()
+        self.autosave_timer = QTimer(self, interval=30_000, timeout=self._autosave)
+        self.autosave_timer.start()
+        if self._recovery_paths():
+            self.notify("An interrupted session is available in File → Recover autosave.", "warning")
         self._refresh_checklist()
         if self.objset.load_error:
             self.notify(self.objset.load_error, "danger")
@@ -681,7 +694,8 @@ class MainWindow(QMainWindow):
         self.sl_hop.valueChanged.connect(lambda: setattr(self, "last_mosaic_version", -1))
         h.addLabelled("Opacity", self.sl_hop)
         self.cmb_mblend = QComboBox()
-        self.cmb_mblend.addItems(["feather", "multiband"])
+        self.cmb_mblend.addItems(["feather", "multiband", "pyramid"])
+        self.cmb_mblend.setToolTip("Pyramid blends four luma frequency bands and places tiles at subpixel positions.")
         self.cmb_mblend.setCurrentText("feather")
         self.cmb_mblend.currentTextChanged.connect(self._mosaic_blend)
         settings.addLabelled("Blend", self.cmb_mblend)
@@ -1083,6 +1097,23 @@ class MainWindow(QMainWindow):
         self.btn_stg_zsweep.setEnabled(False)
         sweep.addWidget(self.btn_stg_zsweep)
         stg.addLayout(sweep.layout(), 4, 0, 1, 2)
+        raster = FlowBar()
+        self.raster_rows, self.raster_cols, self.raster_overlap = QSpinBox(), QSpinBox(), QSpinBox()
+        for spin, suffix in ((self.raster_rows, " rows"), (self.raster_cols, " columns")):
+            spin.setRange(1, 16)
+            spin.setValue(2)
+            spin.setSuffix(suffix)
+            raster.addWidget(spin)
+        self.raster_overlap.setRange(0, 99)
+        self.raster_overlap.setValue(30)
+        self.raster_overlap.setSuffix("% overlap")
+        raster.addWidget(self.raster_overlap)
+        self.btn_raster = self._btn("Simulated raster…", self._stage_raster,
+                                    "Acquire a centred XY grid using the Z range above. Saves a height TIFF "
+                                    "and report per tile in a new raster folder.")
+        self.btn_raster.setEnabled(False)
+        raster.addWidget(self.btn_raster)
+        stg.addLayout(raster.layout(), 5, 0, 1, 2)
         stage_hint = QLabel("Move a real (GRBL) or simulated stage. Jog moves are relative to the last "
                             "reported pose. Zero makes the current position the origin of a GRBL stage; the "
                             "simulated stage keeps the simulator's coordinates, so Zero moves it back to "
@@ -1148,6 +1179,8 @@ class MainWindow(QMainWindow):
         """Stage controls follow the connection and whether an operation is running."""
         busy = self.stage_job is not None and self.stage_job.isRunning()
         ready = self.stage_driver is not None and not busy
+        self.btn_raster.setEnabled(isinstance(self.stage_driver, SimulatedStageDriver)
+                                   and (not busy or getattr(self.stage_job, "is_raster", False)))
         self.btn_stg_connect.setEnabled(not busy)
         self.btn_stg_zero.setEnabled(ready)
         self.btn_stg_zsweep.setEnabled(self.stage_driver is not None)  # doubles as Cancel while a sweep runs
@@ -1219,6 +1252,28 @@ class MainWindow(QMainWindow):
         drv = self.stage_driver
         if drv is not None:
             self._stage_async("Stage zero", lambda **_: drv.zero(), self._stage_show)
+
+    def _stage_raster(self):
+        from ..raster import acquire_raster
+
+        if self.stage_job is not None and self.stage_job.isRunning():
+            if getattr(self.stage_job, "is_raster", False):
+                self.stage_job.cancel = True
+            return
+        drv = self.stage_driver
+        if not isinstance(drv, SimulatedStageDriver) or self.source is not drv.sim_source:
+            self.notify("Connect the simulated stage to the active simulator first.", "warning")
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Save simulated raster in")
+        if not folder:
+            return
+        args = (drv, folder, self.raster_rows.value(), self.raster_cols.value(),
+                self.raster_overlap.value() / 100, self.sp_stg_z0.value(), self.sp_stg_z1.value(), self.sp_stg_n.value())
+        if self._stage_async("Simulated raster", lambda **kw: acquire_raster(*args, **kw),
+                             lambda run: self.notify(f"Raster saved in {run}")):
+            self.stage_job.is_raster = True
+            self.btn_raster.setText("Cancel raster")
+            self.stage_job.finished.connect(lambda: self.btn_raster.setText("Simulated raster…"))
 
     def _stage_zsweep(self):
         drv = self.stage_driver
@@ -1541,24 +1596,47 @@ class MainWindow(QMainWindow):
 
     # ================================================================== theme & shortcuts
     def _build_menus(self):
+        from .acquisition import add_acquisition_actions
+
         file = self.menuBar().addMenu("&File")
         file.addAction("&Open session…", QKeySequence.Open, self._load_session)
         file.addAction("&Save session…", QKeySequence.Save, self._save_session)
+        self._add_session_actions(file)
+        add_acquisition_actions(self, file)
         file.addSeparator()
         export_menu = file.addMenu("&Export")
         export_menu.addAction("Gwyddion height map (.gsf)…", self._export_gsf)
         export_menu.addAction("TIFF height map…", self._export_tiff)
         export_menu.addAction("STL surface mesh…", self._export_stl)
+        self.mesh_action = export_menu.actions()[-1]
+        self.gsf_action = export_menu.actions()[0]
+        export_menu.addAction("Displayed profile (.csv)…", lambda: inspection.save_profile(self))
+        export_menu.addAction("Printable report (.pdf)…", lambda: inspection.save_report_pdf(self))
         export_menu.addSeparator()
         export_menu.addAction("Report bundle…", QKeySequence("Ctrl+E"), self._export_report)
 
+        self.export_menu = export_menu
+        edit = self.menuBar().addMenu("&Edit")
+        self.undo_height = edit.addAction("Undo height edit", QKeySequence.Undo, lambda: self._edit_history(False))
+        self.redo_height = edit.addAction("Redo height edit", QKeySequence.Redo, lambda: self._edit_history(True))
+        self.restore_mosaic = edit.addAction("Restore cleared mosaic", self._restore_cleared_mosaic)
+        self.restore_mosaic.setEnabled(False)
+        self._cleared_mosaic = None
+        edit.addSeparator()
+        edit.addAction("Measurement coordinates…", lambda: inspection.coordinates(self))
+
         view = self.menuBar().addMenu("&View")
+        self.compare_action = view.addAction("Compare height maps…", lambda: inspection.compare_maps(self))
+        view.addSeparator()
         view.addAction(self.dock_left.toggleViewAction())
         view.addAction(self.dock_right.toggleViewAction())
         view.addAction("Reset panel layout", self._reset_layout)
         view.addSeparator()
         self.dark_theme_action = view.addAction("Dark theme", self._toggle_theme)
         self.dark_theme_action.setCheckable(True)
+        help_menu = self.menuBar().addMenu("&Help")
+        help_menu.addAction("User manual", inspection.open_manual)
+        help_menu.addAction("Keyboard shortcuts…", lambda: inspection.show_shortcuts(self))
 
     def _apply_theme(self):
         t = self.t = DARK if self.dark else LIGHT
@@ -1653,7 +1731,7 @@ class MainWindow(QMainWindow):
             self.settings.setValue("resolution", size)
             self._on_source(self.cmb_source.currentIndex())
 
-    def _on_source(self, idx: int):
+    def _on_source(self, idx: int, prepared_replay: ReplaySource | None = None):
         self._ae_active = False
         self._cancel_rotation_measure()
         info = self.cmb_source.itemData(idx)
@@ -1665,7 +1743,7 @@ class MainWindow(QMainWindow):
             self.source = self.sim_source
         elif info == "replay":
             self.sim_source = None
-            self.source = ReplaySource(self.replay)
+            self.source = prepared_replay or ReplaySource(self.replay)
         else:
             modes = camera_modes(info)
             self.cmb_res.blockSignals(True)
@@ -2154,8 +2232,20 @@ class MainWindow(QMainWindow):
 
     def _reset_mosaic(self):
         self._cancel_rotation_measure()
-        self.engine.reset_mosaic(keep_insets=self.chk_keep_insets.isChecked())
-        self.notify("Mosaic cleared.")
+        self._cleared_mosaic = self.engine.reset_mosaic(keep_insets=self.chk_keep_insets.isChecked(), snapshot=True)
+        self.loaded_mosaic = None
+        self.restore_mosaic.setEnabled(True)
+        self.notify("Mosaic cleared. Restore it from Edit.")
+
+    def _restore_cleared_mosaic(self):
+        if self._cleared_mosaic is None:
+            return
+        self.engine.load_mosaic_state(*self._cleared_mosaic)
+        self.loaded_mosaic = None
+        self.last_mosaic_version = -1
+        self._sync_mosaic_controls()
+        self._cleared_mosaic = None
+        self.restore_mosaic.setEnabled(False)
 
     # ================================================================== calibration actions
     def _reject_simulator_cal(self) -> bool:
@@ -2855,6 +2945,8 @@ class MainWindow(QMainWindow):
 
     def _repeat_check(self, a: dict, b: dict) -> str | None:
         """Why two results cannot be compared for repeatability, or None when they can."""
+        if a.get("pose") is None or b.get("pose") is None:
+            return "the capture position is unknown"
         if a["objective"] != b["objective"]:
             return "the objective changed"
         if a["height"].shape != b["height"].shape:
@@ -2910,6 +3002,7 @@ class MainWindow(QMainWindow):
         self._n_results = getattr(self, "_n_results", 0) + 1
         r.setdefault("label", f"#{self._n_results}  {str(r.get('timestamp', ''))[11:19]}  "
                               f"{r['objective'].split(' /')[0]}")
+        self._session_revision += 1
         self.history.insert(0, r)
         del self.history[self.HISTORY:]
         self._refresh_history()
@@ -2927,7 +3020,7 @@ class MainWindow(QMainWindow):
             self._set_result(self.history[i])
             self._show_result()
 
-    def _set_result(self, r: dict):
+    def _set_result(self, r: dict | None):
         """Make `r` the displayed result: the one step every path that replaces the result goes through.
 
         Height tools act on the displayed map: when its height is not the one on screen (a new reconstruction, an
@@ -2935,7 +3028,7 @@ class MainWindow(QMainWindow):
         points were placed on the previous map and must not carry over. A recompute that keeps the height (a
         filter change) keeps them."""
         cur = self.result
-        if cur is None or cur.get("height") is not r.get("height"):
+        if cur is None or r is None or cur.get("height") is not r.get("height"):
             self._disarm_tools()
             self.level_pts = []
         self.result = r
@@ -2953,6 +3046,8 @@ class MainWindow(QMainWindow):
         if self.result is old:
             self._set_result(new)
             found = True
+        if found:
+            self._session_revision += 1
         return found
 
     def _recompute(self):
@@ -3000,6 +3095,7 @@ class MainWindow(QMainWindow):
         # The features are kept only by results with this height and filter: _on_recomputed drops them
         # (metrology.PARAMETER_KEYS) and _ensure_features computes them again for the new result.
         r.update(m)
+        self._session_revision += 1
         r["features_done"] = True
         r["eligibility"] = {**r.get("eligibility", {}), "feature": "ok"}
         self.lbl_job.setText("Feature parameters computed.")
@@ -3092,6 +3188,13 @@ class MainWindow(QMainWindow):
     def _show_result(self):
         r = self.result
         self._update_card()
+        self.export_menu.setEnabled(r is not None)
+        is_height = self.cmb_height.currentIndex() != 2
+        self.gsf_action.setEnabled(is_height)
+        self.mesh_action.setEnabled(is_height)
+        self.compare_action.setEnabled(len(self.history) >= 2)
+        self.undo_height.setEnabled(bool(r and r.get("height_tools") and "height_reconstructed" in r))
+        self.redo_height.setEnabled(bool(r and r.get("height_redo")))
         for widget in (self.height_controls, self.prof_plot, self.prof_label):
             widget.setVisible(r is not None)
         if self.cmb_edf.currentIndex() == 1 and self.sr_result is not None:
@@ -3315,6 +3418,9 @@ class MainWindow(QMainWindow):
         elif units.canon(r["z_unit"]) == units.FRAMES:
             status.append("Z is not calibrated: heights are relative focus progression in camera frames (constant "
                           "knob speed assumed). Use 'Set Z…' to state this sweep's knob travel.")
+        elif r.get("stack_file"):
+            status.append(f"Imported stack: {r['stack_file']}. XY pixel size and Z coordinates are supplied "
+                          "by the file or operator and have not been independently calibrated.")
         elif zs == CalStatus.ESTIMATED.value:
             status.append("Z scale is an ESTIMATE carried over from another sweep or the DOF ruler "
                           f"({html.escape(str(r.get('z_source') or ''))}); it assumes the same knob speed.")
@@ -3433,7 +3539,7 @@ class MainWindow(QMainWindow):
         """Say exactly what will be written before writing it."""
         r = self.result or {}
         txt = (f"<b>{html.escape(what)}</b><br>Result: {html.escape(str(r.get('label', '—')))} · "
-               f"{html.escape(r.get('objective', '—'))}<br>Heights in <b>{unit}</b>"
+               f"{html.escape(r.get('objective', '—'))}<br>Values in <b>{unit}</b>"
                + (f" · {html.escape(z_status_text(r))}" if r else "")
                + f"<br>Pixels without a reliable depth: {html.escape(invalid)}<br>A validity mask (.mask.png) and "
                f"provenance (.json) are written beside it.<br><br>{html.escape(str(path))}")
@@ -3445,13 +3551,18 @@ class MainWindow(QMainWindow):
         if not (self._need_result() and (p := self._save_path(title, name, filt))):
             return
         r = self.result
-        if not self._confirm_export(p, what, units.label(r["z_unit"]), invalid):
+        layer = inspection.LAYERS[self.cmb_height.currentIndex()]
+        unit = "1" if layer == "confidence" else r["z_unit"]
+        if layer == "confidence" and fmt != "tif":
+            self.notify("Use TIFF to export the confidence layer.", "warning")
+            return
+        if not self._confirm_export(p, self.cmb_height.currentText() + " · " + what, units.label(unit), invalid):
             return
         prov = {k: r.get(k) for k in ("label", "result_id", "objective", "z_status", "z_orientation",
                                       "lateral_status", "form_name", "lambda_s_um", "lambda_c_um", "timestamp")}
-        prov["software"] = f"MicroTopos {__version__}"
+        prov.update(software=f"MicroTopos {__version__}", layer=layer)
         try:
-            paths = export.export_height(p, fmt, r["sl_surface"], r["um_per_px"], r["z_unit"], prov,
+            paths = export.export_height(p, fmt, r[layer], r["um_per_px"], unit, prov,
                                          f"MicroTopos {r['objective']} {r.get('z_status')}")
             self.notify(f"Saved {paths[0]} (+ mask and provenance)", "success")
         except OSError as e:
@@ -3482,11 +3593,11 @@ class MainWindow(QMainWindow):
             self.notify(f"Export failed, nothing written: {e}", "danger")
 
     def _export_gsf(self):
-        self._export("gsf", "Export Gwyddion field", "height.gsf", "GSF (*.gsf)", "Filtered height map, Gwyddion .gsf",
+        self._export("gsf", "Export Gwyddion field", "height.gsf", "GSF (*.gsf)", "Gwyddion .gsf",
                      "filled with the median in the .gsf (Gwyddion needs a value); the mask records them")
 
     def _export_tiff(self):
-        self._export("tif", "Export float TIFF", "height.tif", "TIFF (*.tif)", "Filtered height map, 32-bit float TIFF",
+        self._export("tif", "Export float TIFF", "height.tif", "TIFF (*.tif)", "32-bit float TIFF",
                      "NaN")
 
     def _export_stl(self):
@@ -3509,15 +3620,14 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 self.notify(f"Report not written (nothing was left half-done): {e}", "danger")
 
-    def _save_session(self):
+    def _session_signature(self):
+        m = self.engine.mosaic
+        graph = self.engine.mosaic_version if len(m.keyframes) > 1 or m.patches or m.insets else None
+        return self._session_revision, id(self.result), graph
+
+    def _session_payload(self):
         (img, origin), parts = self.engine.mosaic_full()
         mosaic_ok = np.isfinite(img).any() and len(self.engine.mosaic.keyframes) > 1
-        if self.result is None and not mosaic_ok and self.loaded_mosaic is None:
-            self.notify("Nothing to save yet: no height map and no mosaic.", "warning")
-            return
-        p = self._save_path("Save session", "session.npz", "Session (*.npz)")
-        if not p:
-            return
         extra = {"um_preview": getattr(self, "um_preview", None)}
         if len(self.engine.mosaic.keyframes) >= 1:
             extra["mosaic"] = self.engine.mosaic_state()  # under the engine lock: the engine thread mutates it
@@ -3534,37 +3644,152 @@ class MainWindow(QMainWindow):
             if lparts:
                 extra.update(height_mosaic=lparts[0][1], height_mosaic_origin=list(lparts[0][2]),
                              height_mosaic_key=lparts[0][0])
+        entries = [dict(r) for r in self.history]
+        index = next((i for i, r in enumerate(self.history) if r is self.result), None)
+        if self.result is not None and index is None:
+            entries.insert(0, dict(self.result))
+            index = 0
+        settings = {"objective": self.obj.name, "objective_spec": self.obj.to_dict(),
+                    "measure": self.cmb_measure.currentText(), "software": f"MicroTopos {__version__}"}
+        return entries[index] if index is not None else None, settings, extra, entries
+
+    def _save_session(self):
+        if self.result is None and not self.engine.mosaic.keyframes and self.loaded_mosaic is None:
+            self.notify("Nothing to save yet: no height map and no mosaic.", "warning")
+            return False
+        p = self._save_path("Save session", "session.npz", "Session (*.npz)")
+        if not p:
+            return False
+        signature = self._session_signature()
         try:
-            export.save_session(p, self.result, {"objective": self.obj.name, "objective_spec": self.obj.to_dict(),
-                                                 "measure": self.cmb_measure.currentText(),
-                                                 "software": f"MicroTopos {__version__}"}, extra)
-            self.notify(f"Saved {p}" + ("" if self.result is not None else " (mosaic only)"), "success")
-        except OSError as e:
+            r, settings, extra, entries = self._session_payload()
+            export.save_session(p, r, settings, extra, history=entries)
+        except (OSError, ValueError, TypeError) as e:
             self.notify(f"Session not saved: {e}", "danger")
+            return False
+        self._saved_session = signature
+        self._clear_recovery()
+        self._add_recent(p)
+        self.notify(f"Saved {p}", "success")
+        return True
+
+    def _confirm_session_change(self):
+        if self._session_signature() == self._saved_session:
+            return True
+        answer = QMessageBox.question(self, "Unsaved session", "Save your session before continuing?",
+                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        return answer == QMessageBox.Discard or (answer == QMessageBox.Save and self._save_session())
+
+    def _add_session_actions(self, file):
+        recent = file.addMenu("Recent sessions")
+        recover = file.addMenu("Recover autosave")
+
+        def populate(menu, paths, recovery=False):
+            menu.clear()
+            if not paths:
+                menu.addAction("No sessions available").setEnabled(False)
+            for path in paths:
+                label = str(path)
+                if recovery:
+                    try:
+                        modified = time.localtime(path.stat().st_mtime)
+                    except FileNotFoundError:
+                        continue
+                    label = time.strftime("%Y-%m-%d %H:%M:%S", modified) + "  " + path.name
+                menu.addAction(label, lambda checked=False, p=path: self._open_session(p, recovery=recovery))
+
+        recent.aboutToShow.connect(lambda: populate(recent, self._recent_sessions()))
+        recover.aboutToShow.connect(lambda: populate(recover, self._recovery_paths(), True))
+
+    def _recent_sessions(self):
+        return self.settings.value("recent_sessions", [], type=list)
+
+    def _add_recent(self, path):
+        path = str(Path(path).resolve())
+        self.settings.setValue("recent_sessions", ([path] + [p for p in self._recent_sessions() if p != path])[:10])
+
+    @staticmethod
+    def _lock_recovery(path):
+        lock = QLockFile(str(path) + ".lock")
+        lock.setStaleLockTime(0)  # only a dead owner makes its recovery available
+        return lock if lock.tryLock(0) else None
+
+    def _recovery_paths(self):
+        paths = []
+        for p in self._recovery_path.parent.glob("workspace-*.npz"):
+            lock = self._lock_recovery(p)
+            if lock:
+                try:
+                    paths.append((p.stat().st_mtime, p))
+                except FileNotFoundError:
+                    pass  # its owner discarded it between the directory listing and the lock
+                finally:
+                    lock.unlock()
+        return [p for _, p in sorted(paths, reverse=True)]
+
+    def _autosave(self):
+        signature = self._session_signature()
+        if signature in (self._saved_session, self._autosaved_session) or (
+                self._autosave_job is not None and self._autosave_job.isRunning()):
+            return
+        try:
+            self._recovery_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._recovery_lock is None:
+                self._recovery_lock = self._lock_recovery(self._recovery_path)
+                if self._recovery_lock is None:
+                    raise OSError("recovery file is in use")
+            r, settings, extra, entries = self._session_payload()
+        except (OSError, ValueError) as e:
+            self.notify(f"Autosave failed: {e}", "danger")
+            return
+        path = self._recovery_path
+
+        def write(progress, cancelled):
+            export.save_session(path, r, settings, extra, history=entries)
+            return signature
+
+        self._autosave_job = Job(write, label="Autosave")
+        self._start_job(self._autosave_job, self._autosave_done)
+
+    def _autosave_done(self, signature):
+        self._autosaved_session = signature
+        self._autosave_job = None
+        if self._session_signature() == self._saved_session:
+            self._clear_recovery()
+
+    def _clear_recovery(self):
+        try:
+            if self._autosave_job is None or not self._autosave_job.isRunning():
+                self._recovery_path.unlink(missing_ok=True)
+                self._autosaved_session = None
+            if self._recovered_from is not None:
+                path, lock = self._recovered_from
+                path.unlink(missing_ok=True)
+                lock.unlock()
+                self._recovered_from = None
+        except OSError as e:
+            self.notify(f"Could not remove recovery copy: {e}", "warning")
 
     def _load_session(self):
         d = self.settings.value("export_dir", str(Path.home()))
         p, _ = QFileDialog.getOpenFileName(self, "Open session", d, "Session (*.npz)")
-        if not p:
-            return
+        if p:
+            self._open_session(p)
+
+    def _open_session(self, p, *, recovery=False):
         try:
-            r, _s = export.load_session(p)  # validated before anything in the window changes
+            recovery_lock = self._lock_recovery(p) if recovery else None
+            if recovery and recovery_lock is None:
+                raise ValueError("This session is in use in another window.")
+            r, _s, history = export.load_workspace(p)
             mosaic = r.pop("mosaic", None)  # the saved pose graph; applied to the live engine only at the end
             has = "height" in r
-            if has:  # pin the optics it was made with; an unknown objective fails here with a clear message
-                r["objective_spec"] = resolve_result(r).to_dict()
-            if has and r["migrated"]:  # schema 1: recompute what it did not store, and say so
-                if "edf_proc" not in r:
-                    r["edf_proc"] = cv2.resize(r["edf"], (r["height"].shape[1], r["height"].shape[0]),
-                                               interpolation=cv2.INTER_AREA)
-                m = metrology.analyze(r["height"], r["edf_proc"], r["um_per_px"], r["z_unit"],
-                                      resolve_result(r).lateral_cutoff_um, r.get("form_order", 1),
-                                      r.get("lambda_s_um"), r.get("lambda_c_um", 0.0))
-                kept = [w for w in r.get("warnings", []) if not metrology.is_metrology_warning(w)]
-                r["warnings"] = kept + m.pop("warnings") + [
-                    ("Opened from an older session file: the processing image and the filtered surface were "
-                     "recomputed from the stored heights (the original processing image was not stored).")]
-                r.update({k: v for k, v in m.items() if k not in r or k in metrology.PARAMETER_KEYS})
+            entries = history if history is not None else ([r] if has else [])
+            for entry in entries:
+                self._prepare_session_result(entry)
+                entry.setdefault("result_id", uuid.uuid4().hex[:12])
+                entry["mosaic_generation"] = -1
+                entry.setdefault("label", Path(p).name)
             if isinstance(r.get("mosaic_image"), np.ndarray):
                 parts = []
                 if isinstance(r.get("height_mosaic"), np.ndarray):
@@ -3579,10 +3804,9 @@ class MainWindow(QMainWindow):
                 loaded_mosaic = ((r["mosaic_image"], tuple(r["mosaic_origin"]), 1), parts, um_loaded)
             else:
                 loaded_mosaic = None
-            if has:
-                r.setdefault("result_id", uuid.uuid4().hex[:12])
-                r["mosaic_generation"] = -1  # never pinned into the live mosaic
-                r["label"] = f"{Path(p).name}: {r.get('label', '')}".strip(": ")
+            replacing = history is not None
+            if replacing and not self._confirm_session_change():
+                return
             # everything is validated: apply. The live mosaic is replaced under the engine lock, in one step
             # (load_mosaic_state is all-or-nothing); the saved mosaic is the loader's private copy.
             if mosaic is not None:
@@ -3597,19 +3821,65 @@ class MainWindow(QMainWindow):
                 self.engine.load_mosaic_state(mmeta, marrays)
                 self._sync_mosaic_controls()
                 self.last_mosaic_version = -1
-            if loaded_mosaic is not None:
+            elif replacing:
+                self.engine.reset_mosaic()
+            if replacing or loaded_mosaic is not None:
                 self.loaded_mosaic = loaded_mosaic
                 self.last_mosaic_version = -1
-            if has:
+            had_history = bool(self.history)
+            if replacing:
+                self.history = history
+                self.prev_result = None
+                self.sr_result = None
+                self._set_result(r if has else None)
+                self._refresh_history()
+                self._n_results = len(history)
+                self._session_revision += 1
+                if not has:
+                    self.lbl_edf.clear()
+                    self.lbl_height.clear()
+                    self.lbl_3d.clear()
+                    if self.gl is None:
+                        self.relief.set_image(None, 1.0)
+                    else:
+                        self.gl_surf.setVisible(False)
+                    self.p_height.set_image(None, 1.0)
+                    self.p_edf.set_image(None, 1.0)
+                    self.prof_roi.hide()
+                self._show_result()
+            elif has:
+                r["label"] = f"{Path(p).name}: {r['label']}"
                 self._set_result(r)
                 self._remember(r)
                 self._show_result()
-                self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentIndex(3 if has else 1)
+            if replacing:
+                self._clear_recovery()
+            if recovery:
+                self._recovered_from = Path(p), recovery_lock
             else:
-                self.tabs.setCurrentIndex(1)
-            self.notify(f"Opened {p}" + ("" if has else " (mosaic only)"), "success")
-        except Exception as e:  # noqa: BLE001 - a damaged file is reported, the window is unchanged
+                self._add_recent(p)
+                if replacing or not had_history:
+                    self._saved_session = self._session_signature()
+            self.notify(f"{'Recovered' if recovery else 'Opened'} {p}" + ("" if has else " (mosaic only)"), "success")
+        except Exception as e:  # noqa: BLE001 - report a damaged file to the user
             self.notify(f"Could not open session: {e}", "danger")
+
+    @staticmethod
+    def _prepare_session_result(r):
+        r["objective_spec"] = resolve_result(r).to_dict()
+        if r["migrated"]:  # schema 1: recompute what it did not store, and say so
+            if "edf_proc" not in r:
+                r["edf_proc"] = cv2.resize(r["edf"], (r["height"].shape[1], r["height"].shape[0]),
+                                           interpolation=cv2.INTER_AREA)
+            m = metrology.analyze(r["height"], r["edf_proc"], r["um_per_px"], r["z_unit"],
+                                  resolve_result(r).lateral_cutoff_um, r.get("form_order", 1),
+                                  r.get("lambda_s_um"), r.get("lambda_c_um", 0.0))
+            kept = [w for w in r.get("warnings", []) if not metrology.is_metrology_warning(w)]
+            r["warnings"] = kept + m.pop("warnings") + [
+                ("Opened from an older session file: the processing image and the filtered surface were "
+                 "recomputed from the stored heights (the original processing image was not stored).")]
+            r.update({k: v for k, v in m.items() if k not in r or k in metrology.PARAMETER_KEYS})
 
     # ================================================================== Slice 5: capability wiring
     def _load_white_balance(self):
@@ -3800,6 +4070,7 @@ class MainWindow(QMainWindow):
         base = dict(r)
         if "height_reconstructed" not in base:
             base["height_reconstructed"] = r["height"]
+        base.pop("height_redo", None)
         base["height"] = new_height
         base["height_tools"] = list(r.get("height_tools", [])) + [rec]
         base["warnings"] = [w for w in r.get("warnings", []) if not w.startswith(self.TOOL_WARNING)]
@@ -3825,13 +4096,40 @@ class MainWindow(QMainWindow):
         if why is not None:
             self.notify(why, "warning")
             return
-        base = {k: v for k, v in r.items() if k not in ("height_reconstructed", "height_tools")}
+        base = {k: v for k, v in r.items() if k not in ("height_reconstructed", "height_tools", "height_redo")}
         base["height"] = r["height_reconstructed"]
         base["warnings"] = [w for w in r.get("warnings", []) if not w.startswith(self.TOOL_WARNING)]
         job = Job(_metrology_job, base, self.sp_form.value(), self._lam_s(resolve_result(r)), self.sp_lc.value(),
                   label="Metrology")
         self._start_job(job, lambda m, r=r, base=base: self._on_recomputed(
             r, m, base=base, message="Height tools reset: the reconstructed height is restored."), main=True)
+
+    def _edit_history(self, redo: bool):
+        r = self.result
+        if r is None or "height_reconstructed" not in r:
+            return
+        edits = list(r.get("height_tools", []))
+        future = list(r.get("height_redo", []))
+        source, dest = (future, edits) if redo else (edits, future)
+        if not source:
+            return
+        dest.append(source.pop())
+        height = r["height_reconstructed"]
+        for edit in edits:
+            if edit["tool"] == "level3":
+                height = metrology.level_three_points(height, edit["points_px"], radius_px=edit["radius_px"])
+            elif edit["tool"] == "exclude":
+                height = metrology.apply_exclusion_mask(height, edit["rect_px"])
+            else:
+                self.notify("This file contains an unsupported height edit.", "warning")
+                return
+        base = dict(r, height=height, height_tools=edits, height_redo=future)
+        base["warnings"] = [w for w in r.get("warnings", []) if not w.startswith(self.TOOL_WARNING)]
+        base["warnings"].extend(self._tool_warning(edit) for edit in edits)
+        job = Job(_metrology_job, base, self.sp_form.value(), self._lam_s(resolve_result(r)), self.sp_lc.value(),
+                  label="Metrology")
+        self._start_job(job, lambda m: self._on_recomputed(r, m, base=base, message="Height history updated."),
+                        main=True)
 
     def _disarm_tools(self):
         """Hide every tool ROI and leave levelling mode."""
@@ -3955,6 +4253,10 @@ class MainWindow(QMainWindow):
 
     # ================================================================== shutdown
     def closeEvent(self, ev):
+        if not self._confirm_session_change():
+            ev.ignore()
+            return
+        self.autosave_timer.stop()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("state", self.saveState())
         self.timer.stop()
@@ -3976,4 +4278,8 @@ class MainWindow(QMainWindow):
         if self.stage_driver is not None:  # after the source: its thread reads the stage for every frame
             self.stage_driver.close()
             self.stage_driver = None
+        self._clear_recovery()
+        if self._recovery_lock is not None:
+            self._recovery_lock.unlock()
+            self._recovery_lock = None
         super().closeEvent(ev)

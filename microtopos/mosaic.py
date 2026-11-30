@@ -188,7 +188,7 @@ class Mosaic:
         dict copies only: the tile arrays are shared with the snapshot, and the next splat into a shared tile
         copies that tile first (_tile), so the snapshot keeps showing exactly one state of the canvas."""
         self._canvas_epoch += 1
-        return CanvasSnapshot(dict(self.tiles), dict(self.tiles_low) if self.blending == "multiband" else None,
+        return CanvasSnapshot(dict(self.tiles), dict(self.tiles_low) if self.blending in ("multiband", "pyramid") else None,
                               dict(self.tiles_rgb), self.tile, [copy.copy(p) for p in self.patches],
                               list(self.insets), self.um_per_px)
 
@@ -203,8 +203,8 @@ class Mosaic:
         return e
 
     def set_blending(self, mode: str) -> None:
-        if mode not in ("feather", "multiband"):
-            raise ValueError("blending must be 'feather' or 'multiband'")
+        if mode not in ("feather", "multiband", "pyramid"):
+            raise ValueError("blending must be feather, multiband or pyramid")
         if self.blending != mode:
             self.blending = mode
             self._rebuild_canvas()
@@ -987,20 +987,45 @@ class Mosaic:
         mask: np.ndarray | None = None,
         rgb: np.ndarray | None = None,
     ) -> None:
+        mode = self.blending
+        if mode == "pyramid":
+            # Bilinear splatting preserves fractional keyframe positions and is reversible
+            # with the same signed weights when the pose graph moves a keyframe.
+            ix, iy = math.floor(x), math.floor(y)
+            fx, fy = x - ix, y - iy
+            placements = [(ix + dx, iy + dy, wx * wy) for dx, wx in enumerate((1 - fx, fx))
+                          for dy, wy in enumerate((1 - fy, fy)) if wx * wy > 0]
+        else:
+            placements = [(round(x), round(y), 1.0)]
         h, w = img.shape
-        # the mode is read ONCE: another thread switching it in the middle of a splat must not mix the two paths
-        # (the high band would be used without having been computed)
-        multiband = self.blending == "multiband"
         base_f = _feather(h, w)
         if mask is not None:
             base_f = base_f * mask
-        feather = base_f * weight
-        if multiband:
+        bands = []
+        if mode == "multiband":
             img_f = img.astype(np.float32)
             low = cv2.GaussianBlur(img_f, (0, 0), 8.0)
-            high = img_f - low
-            sharp_w = (base_f**4) * weight
-        x0, y0 = round(x), round(y)
+            bands.append((img_f - low, base_f**4))
+        elif mode == "pyramid":
+            # Expand each Gaussian level onto the same pixel grid before differencing.
+            # The residuals and final low pass telescope to the original luma.
+            low = img.astype(np.float32)
+            reduced = low
+            shapes = []
+            for exponent in (4, 3, 2):
+                shapes.append(reduced.shape[::-1])
+                reduced = cv2.pyrDown(reduced)
+                up = reduced
+                for size in reversed(shapes):
+                    up = cv2.pyrUp(up, dstsize=size)
+                bands.append((low - up, base_f**exponent))
+                low = up
+        for x0, y0, fraction in placements:
+            self._splat_at(img, x0, y0, base_f, weight * fraction, rgb, bands, low if bands else None)
+
+    def _splat_at(self, img, x0, y0, base_f, weight, rgb, bands, low):
+        h, w = img.shape
+        feather = base_f * weight
         t = self.tile
         for ty in range(y0 // t, (y0 + h - 1) // t + 1):
             for tx in range(x0 // t, (x0 + w - 1) // t + 1):
@@ -1011,13 +1036,16 @@ class Mosaic:
                 src = (slice(ay0 - y0, ay1 - y0), slice(ax0 - x0, ax1 - x0))
                 dst = (slice(ay0 - ty * t, ay1 - ty * t), slice(ax0 - tx * t, ax1 - tx * t))
                 fea = feather[src]
-                if multiband:
+                if bands:
                     num, den = self._tile(self.tiles, "grey", (tx, ty), ((t, t), (t, t)))
-                    low_num, sharp_den = self._tile(self.tiles_low, "low", (tx, ty), ((t, t), (t, t)))
-                    num[dst] += high[src] * sharp_w[src]
-                    low_num[dst] += low[src] * fea
+                    band_tiles = self._tile(self.tiles_low, "low", (tx, ty), ((t, t),) * (2 * len(bands)))
+                    band_tiles[0][dst] += low[src] * fea
                     den[dst] += fea
-                    sharp_den[dst] += sharp_w[src]
+                    for i, (band, band_weight) in enumerate(bands):
+                        wn = band_weight[src] * weight
+                        accum = num if i == 0 else band_tiles[2 * i]
+                        accum[dst] += band[src] * wn
+                        band_tiles[2 * i + 1][dst] += wn
                 else:
                     num, den = self._tile(self.tiles, "grey", (tx, ty), ((t, t), (t, t)))
                     num[dst] += img[src] * fea
@@ -1046,7 +1074,7 @@ class Mosaic:
     def image(self) -> tuple[np.ndarray, tuple[int, int]]:
         """Assembled full-resolution mosaic (NaN where empty) and the mosaic coordinate of its top-left pixel."""
         img, origin, _ = render_tiles(
-            self.tiles, self.tile, 1, self.tiles_low if self.blending == "multiband" else None
+            self.tiles, self.tile, 1, self.tiles_low if self.blending in ("multiband", "pyramid") else None
         )
         return img, origin
 
@@ -1063,7 +1091,7 @@ class Mosaic:
             self.tiles,
             self.tile,
             preview_factor(self.tiles, self.tile, max_px),
-            self.tiles_low if self.blending == "multiband" else None,
+            self.tiles_low if self.blending in ("multiband", "pyramid") else None,
         )
 
     # ---------------------------------------------------------------- session persistence
@@ -1449,16 +1477,15 @@ def render_tiles(tiles: dict, tile: int, d: int = 1,
             den = cv2.resize(den, (td, td), interpolation=cv2.INTER_AREA)
         sl = (slice((ty - Y0) * td, (ty - Y0 + 1) * td), slice((tx - X0) * td, (tx - X0 + 1) * td))
         if tiles_low is not None:
-            low_num, sharp_den = tiles_low[(tx, ty)]
+            layers = tiles_low[(tx, ty)]
             if d > 1:
-                low_num = cv2.resize(low_num, (td, td), interpolation=cv2.INTER_AREA)
-                sharp_den = cv2.resize(sharp_den, (td, td), interpolation=cv2.INTER_AREA)
-            # empty canvas (no feather weight) is NaN exactly as in the feather render, so that the bounding-box
-            # crop below and every consumer of the NaN mask behave identically in both modes
-            out[sl] = np.where(den > 1e-3,
-                               np.where(sharp_den > 1e-6, num / np.maximum(sharp_den, 1e-6), 0.0)
-                               + low_num / np.maximum(den, 1e-6),
-                               np.nan)
+                layers = [cv2.resize(v, (td, td), interpolation=cv2.INTER_AREA) for v in layers]
+            value = layers[0] / np.maximum(den, 1e-6)
+            for i in range(0, len(layers), 2):
+                band = num if i == 0 else layers[i]
+                weight = layers[i + 1]
+                value += np.divide(band, weight, out=np.zeros_like(band), where=weight > 1e-6)
+            out[sl] = np.where(den > 1e-3, value, np.nan)
         else:
             out[sl] = np.where(den > 1e-3, num / np.maximum(den, 1e-6), np.nan)
     rows = np.where(np.isfinite(out).any(1))[0]

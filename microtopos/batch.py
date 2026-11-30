@@ -18,21 +18,68 @@ import argparse
 import hashlib
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from . import __version__, export, units, zstack
-from .calibration import CalibrationStore
+from .calibration import CalibrationStore, bgr_to_luma
 from .live import LiveEngine
 from .objectives import ObjectiveError, ObjectiveSet, default_data_dir, load_set, resolve
 from .recording import decode, load_manifest
 
 
+class RecordedLuma:
+    """Random access to one decoded luma plane at a time, using the original recording as storage."""
+
+    def __init__(self, files):
+        self.files = files
+
+    def __len__(self):
+        return len(self.files)
+
+    def __getitem__(self, index):
+        path = self.files[index]
+        image = decode(path)
+        if image is None:
+            raise ValueError(f"Cannot decode recorded frame {path.name}.")
+        return np.clip(bgr_to_luma(image) + 0.5, 0, 255).astype(np.uint8)
+
+
+def run_single_sweep(recording, outdir, obj, z_um_per_frame=None, direction=None,
+                     lateral_um_per_px_full=None, working_mib=512, cancelled=None):
+    """Reconstruct one deliberately recorded hand sweep directly from its manifest, without live thinning."""
+    if working_mib <= 0:
+        raise ValueError("Working memory budget must be positive.")
+    man = load_manifest(recording)
+    frames = RecordedLuma(man.files)
+    h, w = frames[0].shape
+    cal = CalibrationStore(None).get(obj)
+    if lateral_um_per_px_full:
+        cal.lateral_um_per_px_full = lateral_um_per_px_full
+    out = Path(outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix=".microtopos-weights-", dir=out) as scratch:
+        result = zstack.reconstruct(frames, None, obj, cal.um_per_px(w, obj, h),
+                                    units.UM if z_um_per_frame else units.FRAMES, z_um_per_frame,
+                                    zstack.ZSettings(workers=1), sample_pos=np.asarray(man.seqs, float),
+                                    z_sign=direction, scratch_file=scratch, working_bytes=working_mib * 2**20,
+                                    cancelled=cancelled)
+    result.update(recording=str(Path(recording).resolve()), recording_warnings=man.warnings,
+                  manifest_sha256=hashlib.sha256((Path(recording) / "frames.json").read_bytes()).hexdigest(),
+                  storage="recording and temporary on-disk fusion weights", working_mib=working_mib,
+                  lateral_status=cal.lateral_status_for(w, h).value,
+                  z_status="CALIBRATED" if z_um_per_frame else "NOMINAL")
+    export.write_report_bundle(out, result, {"microtopos": __version__})
+    export.export_height(out / "height.tif", "tif", result["sl_surface"], result["um_per_px"], result["z_unit"])
+    return result
+
+
 def run_batch(recording: str | Path, outdir: str | Path, objective: str = "10x / 0.25",
               z_um_per_frame: float | None = None, direction: int | None = None,
               lateral_um_per_px_full: float | None = None, settings: zstack.ZSettings | None = None,
-              log=print, objset: ObjectiveSet | None = None) -> dict:
+              log=print, objset: ObjectiveSet | None = None, *, progress=None, cancelled=None) -> dict:
     obj = resolve(objective, objset=objset)  # ObjectiveError (a clear message) for a name not in the list
     man = load_manifest(recording)
     store = CalibrationStore(None)  # nothing is read from or written to the user's calibration
@@ -43,7 +90,11 @@ def run_batch(recording: str | Path, outdir: str | Path, objective: str = "10x /
     caps = []
     eng.on_sweep = caps.append
     corrupt = 0
-    for f, ts, seq in zip(man.files, man.stamps, man.seqs):
+    for i, (f, ts, seq) in enumerate(zip(man.files, man.stamps, man.seqs)):
+        if cancelled and cancelled():
+            raise zstack.Cancelled()
+        if progress and i % 16 == 0:
+            progress(0.5 * i / len(man.files), f"Reading frame {i + 1} of {len(man.files)}")
         img = decode(f)
         if img is None:
             corrupt += 1
@@ -55,7 +106,9 @@ def run_batch(recording: str | Path, outdir: str | Path, objective: str = "10x /
     st = settings or zstack.ZSettings(workers=1)  # one worker: identical results on every run
     sweeps = []
     k = 0
-    for cap in caps:
+    for i, cap in enumerate(caps):
+        if cancelled and cancelled():
+            raise zstack.Cancelled()
         if not cap.usable:
             log(f"ignored incomplete focus movement ({len(cap.frames)} frames, {cap.completeness:.0%} completeness)")
             continue
@@ -67,7 +120,9 @@ def run_batch(recording: str | Path, outdir: str | Path, objective: str = "10x /
                  "seq_first": cap.seqs[0] if cap.seqs else None, "seq_last": cap.seqs[-1] if cap.seqs else None}
         try:
             r = zstack.reconstruct(cap.frames, None, obj, um, unit, z_um_per_frame, st,
-                                   sample_pos=np.asarray(cap.seqs, float), z_sign=direction)
+                                   sample_pos=np.asarray(cap.seqs, float), z_sign=direction,
+                                   cancelled=cancelled, progress=(lambda f, m, i=i:
+                                   progress(0.5 + 0.5 * (i + f) / len(caps), m)) if progress else None)
         except (ValueError, MemoryError) as e:
             entry["error"] = str(e)
             sweeps.append(entry)
@@ -101,6 +156,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("recording", nargs="?")
     ap.add_argument("outdir", nargs="?")
+    ap.add_argument("--single-sweep", action="store_true", help="treat the recording as one hand sweep; read "
+                    "greyscale planes on demand and store fusion weights temporarily in OUTDIR")
+    ap.add_argument("--working-mib", type=int, help="estimated reconstruction array budget for --single-sweep "
+                    "(default 512 MiB)")
     ap.add_argument("--objective", help="objective name from your objective list (default: 10x / 0.25 if listed, "
                                         "else the first objective)")
     ap.add_argument("--objectives", metavar="FILE", help="objective list to use instead of the one in the data folder")
@@ -134,6 +193,16 @@ def main(argv=None):
                  + ", ".join(repr(n) for n in objset.names))
     if a.z_um_per_frame is not None and a.z_um_per_frame <= 0:
         sys.exit("--z-um-per-frame must be positive")
+    if a.working_mib is not None and (not a.single_sweep or a.working_mib <= 0):
+        ap.error("--working-mib requires --single-sweep and a positive MiB count")
+    if a.single_sweep:
+        try:
+            r = run_single_sweep(a.recording, a.outdir, resolve(name, objset=objset), a.z_um_per_frame,
+                                 {"up": 1, "down": -1}.get(a.direction), a.um_per_px, a.working_mib or 512)
+        except (ValueError, OSError, MemoryError) as e:
+            sys.exit(str(e))
+        print(f"{r['frames_used']} frames reconstructed in {r['n_strips']} strip(s); report in {a.outdir}")
+        return
     try:
         s = run_batch(a.recording, a.outdir, name, a.z_um_per_frame,
                       {"up": 1, "down": -1}.get(a.direction), a.um_per_px, objset=objset)

@@ -52,6 +52,16 @@ Simulator demo:: Choose *Run focus sweep* for a height map, *Pan around* for a m
 MicroTopos sets the camera after the stream has started and again after a reconnect, because many cameras ignore settings made earlier. On Linux it switches off automatic exposure, in-camera sharpening and backlight compensation. When the camera has them, it also locks automatic white balance, automatic gain and the dynamic frame rate.
 
 [#objective-step]
+==== Simulated stage raster
+
+Under the advanced camera controls, connect *Simulated stage* while viewing the specimen simulator.
+Set the Z endpoints and sample count, the number of rows and columns, and the percentage overlap of adjacent
+fields. *Simulated raster…* opens a folder picker. The stage follows a serpentine grid centred on its starting
+XY position. Each tile folder contains its reconstructed focus-height TIFF in the simulator's Z coordinates,
+validity mask and report. The run's `raster.json` records tile centres in µm and lists completed tiles.
+*Cancel raster* stops acquisition or reconstruction and preserves completed tiles. A grid outside the simulated
+specimen is refused before the first move. The raster control is available only for the specimen simulator.
+
 === 2. Objective
 
 Choose the objective in use. Keys kbd:[1] to kbd:[9] select the objectives in list order; the step's title shows how many keys are in use. The numerical aperture sets the focus window size, the depth of field used by the reconstruction, and the default roughness S-filter (λ~s~). Change it whenever you turn the nosepiece. A detected objective change asks you to confirm and suggests the objective whose magnification best fits the change of texture scale.
@@ -148,4 +158,6 @@ Shortcuts are ignored while you type in a field.
 * *Calibrations* (`calibration.json` and dark/flat frames) are kept in the program's data folder, for example `~/.local/share/MicroTopos/MicroTopos` on Linux. On Windows the folder is under `%APPDATA%`, and on macOS under `~/Library/Application Support`.
 * *Settings* (window layout, theme, exposure, view rotation, last folders) use Qt's settings store, for example `~/.config/MicroTopos/MicroTopos.conf` on Linux.
 * *Recordings* go to a new folder under `recordings` in the current directory. Each frame is listed in `frames.json` with its sequence number, time, size and checksum. The manifest is kept up to date while recording, so a disconnect leaves a usable recording, marked incomplete.
-* *Sessions* (`.npz`, schema 2) contain the original arrays of the selected result (heights, raw fit, confidence, processing image, filtered surface, and for a height edited with the height tools the height from before the edits, so *Reset height tools* still works after opening it), all report values and warnings, the settings and the mosaic. A session can also hold a mosaic alone. Opening validates the file before anything changes, and an older session is converted with a note about what had to be recomputed.
+* *Sessions* (`.npz`, schema 3) store every map in the result history and the current selection. Each map keeps its processing arrays, report values, warnings and edits, including its height before levelling or exclusions. The session also stores the mosaic graph, patches, insets and acquisition settings. Opening a workspace replaces the current history and mosaic. Older single-map sessions still open into the history. A session can hold a mosaic alone.
+* menu:File[Recent sessions] lists the last ten files opened or saved. Changing a result, selection or mosaic can prompt you to save before closing or replacing a workspace. *Cancel* keeps the window open.
+* The application checks for changes every 30 seconds and writes a recovery copy in the application data directory. After an interruption, choose menu:File[Recover autosave] and select a timestamp. Save the recovered workspace to keep it. A normal close removes the window's recovery copy.

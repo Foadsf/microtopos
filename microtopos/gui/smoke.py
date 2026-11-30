@@ -258,7 +258,11 @@ def run_gui_smoke(seconds: float = 60.0, out=print) -> bool:
     running = w.job if w.job is not before else None
     started = running is not None and running.isRunning()
     pump(app, 0.3)
-    w.close()
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QMessageBox
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+        w.close()
     pump(app, 0.5)
     log.append(f"{'ok' if started and not running.isRunning() else 'FAIL'}    close during a running "
                f"reconstruction cancelled and joined it (started: {started})")

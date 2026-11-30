@@ -68,7 +68,17 @@ def _settings_away_from_the_user(tmp_path_factory):
     it is set for the whole session, subprocesses included, before any module- or session-scoped window exists."""
     previous = os.environ.get("MICROTOPOS_SETTINGS_DIR")
     os.environ["MICROTOPOS_SETTINGS_DIR"] = str(tmp_path_factory.mktemp("settings-session"))
-    yield
+    # Module-scoped windows can close after function fixtures have torn down.
+    # Supply the user's Discard choice to the close prompt for unattended GUI tests.
+    from PySide6.QtWidgets import QMessageBox
+    question = QMessageBox.question
+    def answer(parent, title, *args, **kwargs):
+        if title == "Unsaved session":
+            return QMessageBox.Discard
+        return question(parent, title, *args, **kwargs)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(QMessageBox, "question", answer)
+        yield
     if previous is None:
         os.environ.pop("MICROTOPOS_SETTINGS_DIR", None)
     else:

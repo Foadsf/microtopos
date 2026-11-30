@@ -84,6 +84,7 @@ def test_camera_step_describes_playback_and_switches_back_to_simulator(open_wind
     assert window.demo_box.isVisible()
     assert window.lbl_readback.text() == "Simulator output 640×360"
 
+
 def test_stage_raster_button_writes_simulated_tile(open_window, tmp_path, monkeypatch):
     import json
     import time
@@ -92,7 +93,7 @@ def test_stage_raster_button_writes_simulated_tile(open_window, tmp_path, monkey
     monkeypatch.setattr(main_window, "SimulatorSource",
                         lambda seed, objective: factory(seed, objective, width=96, height=72))
     monkeypatch.setattr(main_window.QFileDialog, "getExistingDirectory", lambda *_: str(tmp_path))
-    window = open_window(simulator_only=True)
+    window = open_window(simulator_only=True, data_dir=tmp_path / 'calibration')
     assert not window.btn_raster.isEnabled()
     window.btn_stg_connect.click()
     until = time.monotonic() + 15

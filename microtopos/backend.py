@@ -23,6 +23,7 @@ import time
 import cv2
 import numpy as np
 
+from . import device_focus
 from .focus import focus_map
 
 PARITY_REL_L2 = 1e-5
@@ -81,6 +82,8 @@ def focus_map_backend(img: np.ndarray, measure: str, window: int, psf_sigma_px: 
     """(focus map, backend that actually ran). The CPU implementation (focus.focus_map) is the reference.
     OpenCL is used only when asked for, when a device exists and the measure has an OpenCL implementation of the
     SAME measure (OPENCL_MEASURES); otherwise, and on any OpenCL error, the CPU runs and "cpu" is returned."""
+    if backend in device_focus.RUNTIMES and measure == "SML":
+        return device_focus.device_sml(img, window, backend)
     used = "cpu"
     if backend == "opencl" and cv2.ocl.haveOpenCL() and measure in OPENCL_MEASURES:
         try:

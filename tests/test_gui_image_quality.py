@@ -37,7 +37,7 @@ def _wait_for(app, cond, timeout=30.0) -> bool:
 def _open(qapp, tmp_path):
     os.environ["XDG_DATA_HOME"] = str(tmp_path / "data")
     os.environ["XDG_CONFIG_HOME"] = str(tmp_path / "config")
-    w = MainWindow(simulator_only=True)
+    w = MainWindow(simulator_only=True, data_dir=tmp_path / "data")
     w.show()
     for _ in range(20):
         qapp.processEvents()

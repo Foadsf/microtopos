@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
 from .. import (
     __version__,
     chromatic,
+    device_focus,
     distortion,
     edgemtf,
     export,
@@ -76,6 +77,7 @@ from ..camera import (
     CameraSource,
     ReplaySource,
     SimulatorSource,
+    camera_formats,
     camera_modes,
     list_cameras,
     opencv_threads,
@@ -854,7 +856,9 @@ class MainWindow(QMainWindow):
         settings = FlowBar()
         bar.addWidget(disclosure("Reconstruction settings", options))
         self.cmb_3d_backend = QComboBox()
-        self.cmb_3d_backend.addItems(["CPU", "OpenCL"])
+        self.cmb_3d_backend.addItems(["CPU", "OpenCL", *(name.upper() for name in device_focus.installed_backends())])
+        self.cmb_3d_backend.setToolTip("Additional device backends accelerate SML when device parity checks pass. "
+                                      "The report lists the backends used.")
         self.cmb_3d_backend.currentTextChanged.connect(lambda t: setattr(self.zst, "backend", t.lower()))
         settings.addLabelled("Backend", self.cmb_3d_backend)
         self.chk_3d_breathing = QCheckBox("Correct focus breathing (experimental)")
@@ -974,6 +978,11 @@ class MainWindow(QMainWindow):
         mode_label.setBuddy(self.cmb_res)
         mode.addWidget(mode_label)
         mode.addWidget(self.cmb_res, 1)
+        self.cmb_format = QComboBox()
+        self.cmb_format.setAccessibleName("Camera pixel format")
+        self.cmb_format.setToolTip("Capture format reported by the driver. Y16 records native 16-bit grayscale.")
+        self.cmb_format.currentTextChanged.connect(lambda _: self._on_source(self.cmb_source.currentIndex()))
+        mode.addWidget(self.cmb_format)
         self.chk_autoexp = QCheckBox("Automatic exposure")
 
         self.sl_exp = QSlider(Qt.Horizontal)
@@ -1090,6 +1099,14 @@ class MainWindow(QMainWindow):
         self.sp_stg_n.setSuffix(" steps")
         self.sp_stg_n.setToolTip("Stage positions in the sweep: one processed frame is captured at each")
         sweep.addWidget(self.sp_stg_n)
+        self.sp_stg_readback = QDoubleSpinBox()
+        self.sp_stg_readback.setDecimals(4)
+        self.sp_stg_readback.setRange(0, 1000)
+        self.sp_stg_readback.setPrefix("Readback spread ")
+        self.sp_stg_readback.setSuffix(" µm")
+        self.sp_stg_readback.setToolTip("Largest difference between readings at one stationary stage position. "
+                                       "Zero groups exactly equal readings only. Set from your stage measurements.")
+        sweep.addWidget(self.sp_stg_readback)
         self.btn_stg_zsweep = self._btn("Z sweep", self._stage_zsweep,
                                         "Drive the stage Z from the first to the second height while the live engine "
                                         "captures the sweep; every frame is labelled with the stage's Z (µm) and the "
@@ -1288,9 +1305,11 @@ class MainWindow(QMainWindow):
             return
         zs = [float(z) for z in np.linspace(self.sp_stg_z0.value(), self.sp_stg_z1.value(), self.sp_stg_n.value())]
         src = self.source
+        tolerance = self.sp_stg_readback.value()
 
         def run(progress=None, cancelled=None):
-            return capture_z_sweep(drv, src, self.engine, zs, cancelled=cancelled, progress=progress)
+            return capture_z_sweep(drv, src, self.engine, zs, z_readback_tolerance_um=tolerance,
+                                   cancelled=cancelled, progress=progress)
 
         def done(poses):
             self.btn_stg_zsweep.setText("Z sweep")
@@ -1745,7 +1764,19 @@ class MainWindow(QMainWindow):
             self.sim_source = None
             self.source = prepared_replay or ReplaySource(self.replay)
         else:
-            modes = camera_modes(info)
+            if getattr(self, "_format_camera", None) != info:
+                self._format_camera = info
+                self._camera_formats = camera_formats(info)
+                self.cmb_format.blockSignals(True)
+                self.cmb_format.clear()
+                if "MJPG" in self._camera_formats or set(self._camera_formats) != {"Y16"}:
+                    self.cmb_format.addItem("MJPEG / driver default", "MJPG")
+                if "Y16" in self._camera_formats:
+                    self.cmb_format.addItem("Y16 grayscale", "Y16")
+                self.cmb_format.setVisible("Y16" in self._camera_formats)
+                self.cmb_format.blockSignals(False)
+            pixel_format = self.cmb_format.currentData()
+            modes = camera_modes(info, pixel_format, self._camera_formats)
             self.cmb_res.blockSignals(True)
             self.cmb_res.clear()
             self.cmb_res.addItems(modes)
@@ -1754,6 +1785,7 @@ class MainWindow(QMainWindow):
             w, h = (int(v) for v in self.cmb_res.currentText().split("x"))
             self.sim_source = None
             self.source = CameraSource(info, w, h, 25)
+            self.source.pixel_format = pixel_format
         self.source.start()
         self.engine.set_source(self.source)
         self.coverage_group.hide()
@@ -2896,6 +2928,7 @@ class MainWindow(QMainWindow):
         else:
             z, unit, zstat, zcal = None, units.FRAMES, CalStatus.NOMINAL.value, None
         st = zstack.ZSettings(measure=self.cmb_measure.currentText(), form_order=self.sp_form.value(),
+                              z_readback_tolerance_um=cap.z_readback_tolerance_um,
                               lam_s_um=self._lam_s(obj), lam_c_um=self.sp_lc.value(),
                               workers=max(1, (os.cpu_count() or 2) - 1),
                               backend=self.zst.backend, correct_breathing=self.zst.correct_breathing,

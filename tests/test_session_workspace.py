@@ -1,5 +1,6 @@
 """Workspace round trips through File actions and the crash recovery of an interrupted GUI process."""
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -96,7 +97,7 @@ def test_recover_autosave_from_process_that_exited_without_closing(window, tmp_p
     src = tmp_path / "source.npz"
     export.save_session(src, a, {}, history=[a, b])
     code = """
-        import os, sys, time
+        import os, signal, sys, time
         from pathlib import Path
         from PySide6.QtWidgets import QApplication
         from microtopos.gui import main_window
@@ -106,17 +107,18 @@ def test_recover_autosave_from_process_that_exited_without_closing(window, tmp_p
         w._open_session(sys.argv[2])
         assert len(w.history) == 2, w.toast.text()
         w.cmb_hist.setCurrentIndex(1)
+        w.autosave_timer.setSingleShot(True)
         w.autosave_timer.start(10)
         deadline = time.monotonic() + 15
         while w._autosaved_session is None and time.monotonic() < deadline:
             app.processEvents()
             time.sleep(.01)
         assert w._recovery_path.is_file()
-        os._exit(73)
+        os.kill(os.getpid(), signal.SIGTERM)
     """
     crash = subprocess.run([sys.executable, "-c", textwrap.dedent(code), str(tmp_path), str(src)],
                            check=False, capture_output=True, text=True, timeout=90)
-    assert crash.returncode == 73, crash.stderr
+    assert crash.returncode == (signal.SIGTERM if os.name == "nt" else -signal.SIGTERM), crash.stderr
     recover = submenu(window, "Recover autosave")
     assert len(recover.actions()) == 1 and recover.actions()[0].isEnabled()
     recover.actions()[0].trigger()

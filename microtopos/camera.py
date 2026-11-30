@@ -280,7 +280,7 @@ class CameraSource(FrameSource):
         self.applied_seq = 0  # incremented every time `applied` is replaced (the GUI refreshes its readback on it)
 
     def open(self) -> cv2.VideoCapture:
-        if sys.platform.startswith("linux"):
+        if self.pixel_format == "Y16" or sys.platform.startswith("linux"):
             api = cv2.CAP_V4L2
         elif sys.platform == "win32":
             # DirectShow rather than OpenCV's default (MSMF) on Windows: the manual-exposure fallback in
@@ -293,7 +293,7 @@ class CameraSource(FrameSource):
         else:
             api = cv2.CAP_ANY
         cap = cv2.VideoCapture(self.info.index, api)
-        if not cap.isOpened() and api != cv2.CAP_ANY:
+        if not cap.isOpened() and api != cv2.CAP_ANY and self.pixel_format != "Y16":
             cap = cv2.VideoCapture(self.info.index, cv2.CAP_ANY)
         if not cap.isOpened():
             raise RuntimeError(f"cannot open camera {self.info.name}")
@@ -312,8 +312,11 @@ class CameraSource(FrameSource):
                 cap.release()
                 raise RuntimeError("Driver did not negotiate native Y16 with RGB conversion disabled.")
             self._native_shape = (int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+            self.readback["raw_mode_accepted"] = True
         else:
-            cap.set(cv2.CAP_PROP_CONVERT_RGB, int(self.readback["fourcc"] != "MJPG"))
+            mjpeg = self.readback["fourcc"] == "MJPG"
+            accepted = cap.set(cv2.CAP_PROP_CONVERT_RGB, int(not mjpeg))
+            self.readback["raw_mode_accepted"] = bool(mjpeg and accepted)
         return cap
 
     def _native_plane(self, raw):
@@ -386,24 +389,31 @@ class CameraSource(FrameSource):
                               "white_balance_temperature_auto", "gain_automatic", "autogain"):
                         if k in ctrls:
                             vals[k] = 0
-                return self.controls.set(**vals)
+                got = self.controls.set(**vals) if vals else {}
+                if exposure is not None and "exposure_time_absolute" not in vals:
+                    got["exposure_control"] = "unavailable on this video node; set exposure on the camera"
+                return got
         # Cross-platform OpenCV property fallback (Windows DirectShow/MSMF, macOS AVFoundation, Linux loopback)
         if cap is not None:
             got = {}
             if exposure is None:
-                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75 if sys.platform.startswith("linux") else 1)
+                exposure_ok = cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75 if sys.platform.startswith("linux") else 1)
             else:
                 cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25 if sys.platform.startswith("linux") else 0)
                 v = math.log2(max(exposure, 1) * 1e-4) if sys.platform == "win32" else float(exposure)
-                cap.set(cv2.CAP_PROP_EXPOSURE, v)
+                exposure_ok = cap.set(cv2.CAP_PROP_EXPOSURE, v)
                 cap.set(cv2.CAP_PROP_AUTO_WB, 0)
                 # Gain is deliberately left to the device: 59a96f2 forced CAP_PROP_GAIN=0 here, which silently darkens
                 # the image on cameras whose gain 0 is not "unity" and is not reported in the read-back. The V4L2 path
                 # only switches automatic gain off (it keeps the current value); this path cannot do even that.
-            if sharpness_off:
-                cap.set(cv2.CAP_PROP_SHARPNESS, 0)
-            got["exposure"] = round(float(cap.get(cv2.CAP_PROP_EXPOSURE)), 3)
-            got["sharpness"] = round(float(cap.get(cv2.CAP_PROP_SHARPNESS)), 3)
+            if sharpness_off and not cap.set(cv2.CAP_PROP_SHARPNESS, 0):
+                got["sharpness_control"] = "driver rejected sharpness control"
+            else:
+                got["sharpness"] = round(float(cap.get(cv2.CAP_PROP_SHARPNESS)), 3)
+            if exposure_ok:
+                got["exposure"] = round(float(cap.get(cv2.CAP_PROP_EXPOSURE)), 3)
+            else:
+                got["exposure_control"] = "driver rejected exposure control; set exposure on the camera"
             return got
         return {}
 

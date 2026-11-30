@@ -64,6 +64,8 @@ class ZSettings:
     backend: str = "cpu"  # "cpu" (reference) or "opencl" (focus measure + guided filter; CPU fallback; see backend.py)
     correct_breathing: bool = False  # EXPERIMENTAL: per-frame magnification drift from the pair scales, folded into the warps
     allow_tiling: bool = True  # strip-wise (tiled) reconstruction to bound peak memory when RAM is tight
+    z_readback_tolerance_um: float = 0.0  # stated maximum difference between two readings at one settled Z
+
 
 
 def rescale_warp(W: np.ndarray, f: float) -> np.ndarray:
@@ -268,11 +270,32 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     reversal_at = None
     if z_labels is not None:
         z_all = np.asarray(z_labels, np.float64)
-        a, b = sff.monotonic_segments_from_z(z_all)[0]
-        idx = np.arange(a, b)
+        tol = st.z_readback_tolerance_um
+        if not np.isfinite(tol) or tol < 0 or (tol and z_unit != units.UM):
+            raise ValueError("readback tolerance must be nonnegative, finite and in micrometres")
+        if z_all.ndim != 1 or not np.isfinite(z_all).all():
+            raise ValueError("known Z positions must be finite and one-dimensional")
+        # Group before deciding direction: noise during a dwell can look like a series of reversals.
+        # Bounding the whole group's span prevents a slowly moving stage from chaining adjacent steps together.
+        settled = []
+        lo = hi = z_all[0]
+        for i, reading in enumerate(z_all[1:], start=1):
+            if max(hi, reading) - min(lo, reading) > tol:
+                settled.append(i - 1)
+                lo = hi = reading
+            else:
+                lo, hi = min(lo, reading), max(hi, reading)
+        settled.append(n_in - 1)
+        indices = np.asarray(settled)
+        if len(indices) != n_in:
+            description = "while z had not changed" if tol == 0 else f"within a settled Z span of {tol:g} µm"
+            warnings.append(f"{n_in - len(indices)} of {n_in} frames were taken {description}; "
+                            f"the last frame at each of the {len(indices)} positions was used.")
+        a, b = sff.monotonic_segments_from_z(z_all[indices])[0]
+        idx = indices[a:b]
         z = z_all[idx]
-        if b - a < n_in:
-            reversal_at = int(b if a == 0 else a)
+        if b - a < len(indices):
+            reversal_at = int(indices[b if a == 0 else a])
         orientation, scale_used = "known", None
     else:
         t = sff.find_reversal(tiles)
@@ -298,17 +321,6 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         warnings.append(f"Focus direction reversed at frame {reversal_at}; used the longer monotonic part, the "
                         f"{part} ({len(idx)} of {n_in} frames)"
                         + ("; a stated direction refers to that pass." if z_labels is None else "."))
-    if z_labels is not None and len(idx) > 1:
-        # A motorised stage settles at each position, and frames keep arriving meanwhile: several frames share one z.
-        # The peak fit runs over consecutive samples, so a window of them spanning one or two distinct z values has no
-        # curvature to fit (a real capture went from 93 % to 8-18 % valid pixels). Keep the last, settled frame of each
-        # run of unchanged z, as the hand-sweep path does for pauses (sff.drop_pauses).
-        tol = 1e-4 * float(np.ptp(z)) if np.ptp(z) > 0 else 0.0
-        last_of_run = np.append(np.abs(np.diff(z)) > tol, True)
-        if not last_of_run.all():
-            warnings.append(f"{int((~last_of_run).sum())} of {len(idx)} frames were taken while z had not changed; "
-                            f"the last frame at each of the {int(last_of_run.sum())} positions was used.")
-            idx, z = idx[last_of_run], z[last_of_run]
     if len(idx) < 7:
         raise ValueError(f"Too few usable frames in the sweep ({len(idx)}); sweep more slowly or further.")
     if z[-1] < z[0]:
@@ -530,6 +542,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         "breathing_scale_range": float(max(scales) - min(scales)), "focus_window_px": window,
         "measure": st.measure, "backend": "+".join(sorted(ran)), "timings": timings, "warnings": warnings,
         "frame_indices": idx.tolist(), "z_values": z.tolist(),
+        "z_readback_tolerance_um": st.z_readback_tolerance_um if z_labels is not None else None,
         "sample_positions": (None if z_labels is not None else
                              [float(v) for v in (sample_pos if sample_pos is not None else np.arange(n_in))[idx]]),
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),

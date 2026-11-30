@@ -13,6 +13,7 @@ Failures of a real controller are reported as `StageError`, never as a stale or 
 from __future__ import annotations
 
 import glob
+import math
 import re
 import sys
 import threading
@@ -439,7 +440,7 @@ class GrblStageDriver(StageDriver):
 
 
 def capture_z_sweep(driver: StageDriver, source, engine, z_um_list: list[float], *, settle_s: float = 5.0,
-                    cancelled: Callable[[], bool] | None = None,
+                    z_readback_tolerance_um: float = 0.0, cancelled: Callable[[], bool] | None = None,
                     progress: Callable[[float, str], None] | None = None) -> list[StagePose]:
     """Drive `driver` through `z_um_list` (µm) while `engine` captures the sweep under manual-Z override.
 
@@ -454,6 +455,12 @@ def capture_z_sweep(driver: StageDriver, source, engine, z_um_list: list[float],
 
     if not z_um_list:
         raise ValueError("empty Z list")
+    if not math.isfinite(z_readback_tolerance_um) or z_readback_tolerance_um < 0:
+        raise ValueError("stage readback tolerance must be finite and nonnegative")
+    if any(a != b and abs(b - a) <= 2 * z_readback_tolerance_um
+           for a, b in zip(z_um_list, z_um_list[1:], strict=False)):
+        raise ValueError("stage step must exceed twice the readback tolerance")
+    source.z_readback_tolerance_um = z_readback_tolerance_um
     poses: list[StagePose] = []
     # Approach the start with motion analysis paused (a jump in Z would otherwise be taken for a sweep that began
     # early), and let the engine's pre-roll fill with frames at the start Z only.
@@ -461,7 +468,7 @@ def capture_z_sweep(driver: StageDriver, source, engine, z_um_list: list[float],
     source.label_with_stage = True  # frames carry the stage's Z only while the stage drives the focus
     try:
         first = driver.move_to(z_um=z_um_list[0])
-        _wait_processed_at(source, first.z_um, settle_s, frames=PREROLL)
+        _wait_processed_at(source, first.z_um, settle_s, frames=PREROLL, tolerance_um=z_readback_tolerance_um)
         engine.set_override(Override.Z)
         for i, z in enumerate(z_um_list):
             if progress:
@@ -470,15 +477,15 @@ def capture_z_sweep(driver: StageDriver, source, engine, z_um_list: list[float],
                 break
             p = driver.move_to(z_um=z)
             poses.append(p)
-            _wait_processed_at(source, p.z_um, settle_s)
+            _wait_processed_at(source, p.z_um, settle_s, tolerance_um=z_readback_tolerance_um)
     finally:
         engine.set_override(Override.AUTO)
         source.label_with_stage = False
     return poses
 
 
-def _wait_processed_at(source, z_um: float, timeout: float, frames: int = 1) -> None:
-    """Block until a frame labelled with Z == z_um has been published and the engine has then processed `frames`
+def _wait_processed_at(source, z_um: float, timeout: float, frames: int = 1, *, tolerance_um: float = 0.0) -> None:
+    """Block until a frame labelled within the stated tolerance of z_um has been published and the engine has then processed `frames`
     further frames (each of them was published after the stage settled, so it carries the same Z)."""
     t0 = time.perf_counter()
     seen_seq = None
@@ -489,7 +496,7 @@ def _wait_processed_at(source, z_um: float, timeout: float, frames: int = 1) -> 
         if item is not None:
             _, _, seq, truth = item
             if seen_seq is None:
-                if truth is not None and truth.focus_z_um == z_um:
+                if truth is not None and abs(truth.focus_z_um - z_um) <= tolerance_um:
                     seen_seq = seq
             else:
                 c = source.consumed_seq

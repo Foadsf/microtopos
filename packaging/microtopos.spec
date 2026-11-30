@@ -1,5 +1,6 @@
 # PyInstaller spec for the portable MicroTopos executables (used by packaging/build.py).
 # -*- mode: python -*-
+import os
 import sys
 from pathlib import Path
 
@@ -37,9 +38,10 @@ if sys.platform.startswith("linux"):
 
 pyz = PYZ(a.pure)
 if sys.platform == "darwin":
-    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="microtopos", console=False)
+    identity = os.environ.get("MICROTOPOS_MAC_SIGN_IDENTITY")
+    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="microtopos", console=False, codesign_identity=identity)
     coll = COLLECT(exe, a.binaries, a.datas, name="microtopos")
-    app = BUNDLE(coll, name="microtopos.app", bundle_identifier="org.microtopos.MicroTopos",
+    app = BUNDLE(coll, name="microtopos.app", bundle_identifier="org.microtopos.MicroTopos", codesign_identity=identity,
                  info_plist={"NSCameraUsageDescription": "MicroTopos reads the microscope camera to stitch mosaics "
                              "and measure height maps.", "NSHighResolutionCapable": True})
 else:

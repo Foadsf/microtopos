@@ -86,7 +86,7 @@ class DwellStill:
 
 @dataclass
 class SweepCapture:
-    frames: list  # full-resolution corrected luma, uint8
+    frames: list  # full-resolution corrected luma; float32 on the 0..255 scale for native 16-bit samples
     z: np.ndarray | None  # physical z per frame when known (simulator / motor), else None
     pose: tuple[float, float]  # mosaic camera position at sweep start (preview pixels)
     objective: str
@@ -107,6 +107,8 @@ class SweepCapture:
     white_balance: tuple[float, float, float] | None = None  # (B, G, R) gains already applied to color_frames
     linearization: str = ""  # LiveEngine.linearization at capture: what the luma values are
     lateral_ca: object | None = None  # chromatic.LateralCA to apply to color_frames (not yet applied)
+
+    z_readback_tolerance_um: float = 0.0  # stated maximum spread of repeated stage readbacks at rest
 
     @property
     def usable(self) -> bool:
@@ -671,6 +673,7 @@ class LiveEngine:
                            self.mosaic_generation if mosaic_generation is None else mosaic_generation,
                            self.exposure, self.linearize, prev_shape,
                            self.objective, manual=manual, color_frames=c_frames,
+                           z_readback_tolerance_um=getattr(self.source, "z_readback_tolerance_um", 0.0) if z is not None else 0.0,
                            white_balance=self.wb_gains if c_frames is not None else None,
                            linearization=self.linearization(shape),
                            lateral_ca=self.lateral_ca_for(shape) if c_frames is not None else None)
@@ -902,6 +905,7 @@ class LiveEngine:
         corr = self._corrector_for(raw.shape)(raw)
         sat = float(np.mean(raw_luma >= 250))
         full_u8 = np.clip(corr + 0.5, 0, 255).astype(np.uint8)
+        sweep_frame = corr if bgr.dtype == np.uint16 else full_u8
         h, w = raw.shape
         pw = min(PREVIEW_W, w)
         ph = round(h * pw / w)
@@ -1006,7 +1010,7 @@ class LiveEngine:
                 self.log(f"view changed (magnification ratio {ev.detail.get('magnification_ratio')})", seq)
             if ev.kind == "objective_change" and self.on_objective_hint:
                 self.on_objective_hint(ev.detail.get("magnification_ratio"))
-        self._preroll.append((full_u8, z_true, tiles, seq, ts, cbgr))
+        self._preroll.append((sweep_frame, z_true, tiles, seq, ts, cbgr))
         if self._held is not None and (seq > self._held[3] or state == State.PAN):
             held, self._held = self._held, None
             if state != State.PAN:  # the stage moved: the held part no longer belongs to this view
@@ -1019,7 +1023,7 @@ class LiveEngine:
                     self._buf.thin()  # sequence numbers are thinned too, so z spacing stays in source frames
                     self._n_preroll = (self._n_preroll + 1) // 2
                     self._stride *= 2
-                self._buf.append(full_u8, z_true, tiles, seq, ts, cbgr)
+                self._buf.append(sweep_frame, z_true, tiles, seq, ts, cbgr)
             self._zcount += 1
             self._cov = fm if self._cov is None else np.maximum(self._cov, fm)
             in_focus = fm >= 0.7 * self._cov

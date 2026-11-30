@@ -700,16 +700,16 @@ def test_radiometric_corrector_three_channel_image_with_per_channel_dark_and_fla
     assert np.all(RadiometricCorrector(dark, None)(img) == pytest.approx(50.0))  # dark only: plain subtraction
 
 
-def test_camera_source_has_no_16bit_capture_mode():
-    """The 'Y16' capture request could never take effect (the stream is always opened as MJPG and decoded here),
-    so the mode and its readback claim are gone. 16-bit data enters through recordings only."""
-    import inspect
+def test_camera_source_refuses_an_unnegotiated_native_format(monkeypatch):
+    from microtopos.camera import CameraInfo, CameraSource
 
-    from microtopos.camera import CameraSource
-
-    assert "high_bit_depth" not in inspect.signature(CameraSource).parameters
-    assert "Y16" not in inspect.getsource(CameraSource)
-    assert "16-bit raw" not in inspect.getsource(CameraSource)
+    cap = _FakeCap()
+    cap.release = lambda: None
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *args: cap)
+    src = CameraSource(CameraInfo(0, "simulated native camera"), pixel_format="Y16")
+    with pytest.raises(RuntimeError, match="did not negotiate native Y16"):
+        src.open()
+    assert (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"Y16 ")) in cap.sets
 
 
 class _FakeCap:

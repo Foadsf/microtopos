@@ -14,8 +14,6 @@ import argparse
 import sys
 import time
 
-import cv2
-
 from .camera import CameraSource, list_cameras
 from .recording import RecordingError, RecordingWriter
 
@@ -36,10 +34,8 @@ def main(argv=None):
     src = CameraSource(cams[0])
     controls = src.set_manual_exposure(None if a.exposure == 0 else a.exposure)
     cap = src.open()
-    raw_ok = cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)  # ask for the MJPEG bytes undecoded
     try:
-        writer = RecordingWriter(a.outdir, cams[0].name, {**src.readback, "raw_mode_accepted": bool(raw_ok)},
-                                 controls)
+        writer = RecordingWriter(a.outdir, cams[0].name, src.readback, controls)
     except FileExistsError as e:
         sys.exit(str(e))
     t0 = time.perf_counter()

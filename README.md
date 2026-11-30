@@ -45,7 +45,19 @@ Python 3.12 or newer (CI tests 3.12 and 3.13; development runs on 3.14). On Pyth
 
 ## Status (v0.13, November 2026)
 
-v0.13.0 streamlines the workspace:
+v0.13.1 fixes defects found in an audit of 0.11–0.13; no feature was removed:
+
+- Measurements no longer crash or hang:
+  - Colour-fringe correction works when the preview size has a different rounding from the capture size (1360×768 shown at 640×361).
+  - Sharpness from an edge handles a double edge, such as a stage-micrometer line, instead of failing with NaN.
+  - Rolling-shutter, distortion and colour-fringe measurements cancel and re-enable their buttons when the camera, capture size or objective changes.
+- **Measure camera response** solves the Debevec–Malik system sparsely. OpenCV's dense solver took 263 s for 24 frames on Windows.
+- A damaged calibration file is rejected with a message instead of stopping the live view.
+- Measurements taken with the simulator are no longer saved to the calibration file.
+- Optics calibrations (colour fringes, edge PSF, distortion) now count as data when an objective is renamed over another, so they are not silently overwritten.
+- The manual documents the 0.11 and 0.12 controls.
+
+v0.13.0 streamlined the workspace:
 
 - It opens in light mode; a saved theme preference is kept.
 - **Start Z capture** and **Record raw stream** are on the Live bar.

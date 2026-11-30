@@ -243,8 +243,8 @@ def refine_depth(z: np.ndarray, conf: np.ndarray, guide: np.ndarray, radius: int
                  *, backend: str = "cpu") -> tuple[np.ndarray, set[str]]:
     """Edge-aware smoothing guided by the all-in-focus image, with one round of outlier rejection.
 
-    backend selects "cpu" (reference) or "opencl" for the guided filter (CPU fallback if OpenCL is
-    unavailable or fails); see backend.guided_filter_backend. Returns (refined depth, the set of backends the
+    backend selects "cpu" (reference), "opencl", or "mojo" for the guided filter (CPU fallback if unavailable
+    or on error); see backend.guided_filter_backend. Returns (refined depth, the set of backends the
     guided filter actually ran on), so the caller can record what ran.
     """
     from .backend import guided_filter_backend

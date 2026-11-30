@@ -27,6 +27,7 @@ import pytest
 # Reasons that describe an absent capability. Never add a reason that describes a wrong or diverging result.
 ALLOWED_SKIP_REASONS = (
     r"^no OpenCL device$",
+    r"^native Mojo extension not built ",  # optional native Mojo backend (built via tools/build_mojo.py)
     r"^needs Xvfb and a window manager ",  # a test that needs a real X server and window manager (Linux only)
     r"^Windows memory query ",  # a Windows-only API test on another platform
 )
@@ -59,6 +60,18 @@ def require_opencl() -> None:
     if _env_on("MICROTOPOS_REQUIRE_OPENCL"):
         pytest.fail("MICROTOPOS_REQUIRE_OPENCL=1 but no usable OpenCL device was found", pytrace=False)
     pytest.skip("no OpenCL device")
+
+
+def require_mojo():
+    """Return compiled microtopos._native_mojo; skip when not built, or fail when MICROTOPOS_REQUIRE_MOJO=1."""
+    from microtopos import backend
+
+    mod = backend._load_mojo()
+    if mod is not None:
+        return mod
+    if _env_on("MICROTOPOS_REQUIRE_MOJO"):
+        pytest.fail("MICROTOPOS_REQUIRE_MOJO=1 but microtopos._native_mojo is not built", pytrace=False)
+    pytest.skip("native Mojo extension not built (run python tools/build_mojo.py)")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -144,6 +157,12 @@ def _no_thread_outlives_its_module():
 def opencl():
     """Fixture form of require_opencl(): the test runs only on a machine with an OpenCL device."""
     require_opencl()
+
+
+@pytest.fixture
+def mojo():
+    """Fixture form of require_mojo(): returns microtopos._native_mojo when built, else capability-skips."""
+    return require_mojo()
 
 
 @pytest.fixture

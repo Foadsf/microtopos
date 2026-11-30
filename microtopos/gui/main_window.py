@@ -843,7 +843,7 @@ class MainWindow(QMainWindow):
         settings = FlowBar()
         bar.addWidget(disclosure("Reconstruction settings", options))
         self.cmb_3d_backend = QComboBox()
-        self.cmb_3d_backend.addItems(["CPU", "OpenCL"])
+        self.cmb_3d_backend.addItems(["CPU", "OpenCL", "Mojo"])
         self.cmb_3d_backend.currentTextChanged.connect(lambda t: setattr(self.zst, "backend", t.lower()))
         settings.addLabelled("Backend", self.cmb_3d_backend)
         self.chk_3d_breathing = QCheckBox("Correct focus breathing (experimental)")

@@ -60,7 +60,7 @@ class ZSettings:
     workers: int = 4
     conf_threshold: float = 0.25
     memory_fraction: float = 0.8  # refuse a job whose estimated peak exceeds this share of available memory
-    backend: str = "cpu"  # "cpu" (reference) or "opencl" (focus measure + guided filter; CPU fallback; see backend.py)
+    backend: str = "cpu"  # "cpu" (reference), "opencl", or "mojo" (focus measure + guided filter; CPU fallback; see backend.py)
     correct_breathing: bool = False  # EXPERIMENTAL: per-frame magnification drift from the pair scales, folded into the warps
     allow_tiling: bool = True  # strip-wise (tiled) reconstruction to bound peak memory when RAM is tight
 

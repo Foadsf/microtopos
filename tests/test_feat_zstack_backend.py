@@ -319,13 +319,14 @@ def test_guided_filter_backend_parity_and_nan():
     assert np.array_equal(np.isnan(out_cpu), np.isnan(out_cl))
 
 def test_benchmark_reports_every_measure_with_parity_and_a_working_negative_control():
-    from microtopos import backend
+    from microtopos import backend, focus
 
     r = backend.benchmark(96, 64, reps=2)
-    assert set(r["measures"]) == {"DoG band-pass", "Tenengrad", "SML", "guided filter"}
+    assert set(r["measures"]) == set(focus.MEASURES) | {"guided filter"}
     assert all(m["cpu_ms"] > 0 for m in r["measures"].values())
     require_opencl()
-    for name, m in r["measures"].items():
+    for name in (*backend.OPENCL_MEASURES, "guided filter"):
+        m = r["measures"][name]
         assert m["opencl_with_transfer_ms"] > 0, name
         assert m["parity"]["ok"] and m["parity"]["negative_control_detected"], (name, m["parity"])
     # the control is a real control: a 1 % corrupted output must fail the very comparison the bench uses

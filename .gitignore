@@ -24,3 +24,7 @@ docs/node_modules/
 docs/_site/
 .claude/
 packaging/unzipped/
+# compiled native Mojo extension artifacts (built locally via tools/build_mojo.py)
+microtopos/_native_mojo*.so
+microtopos/_native_mojo*.pyd
+

@@ -157,10 +157,16 @@ def parse_jpeg(data: bytes) -> JpegInfo:
             if m not in (0xC0, 0xC1):
                 raise ValueError(f"{_SOF_NAMES[m]} JPEG (SOF{m - 0xC0}) is not supported: only sequential Huffman "
                                  "(baseline or extended) frames")
+            if len(seg) < 6:
+                raise ValueError("truncated SOF segment")
             precision, height, width, nc = seg[0], int.from_bytes(seg[1:3], "big"), int.from_bytes(seg[3:5], "big"), seg[5]
             if precision != 8:
                 raise ValueError(f"{precision}-bit JPEG is not supported: only 8-bit samples")
+            if nc < 1 or width < 1 or height < 1 or len(seg) < 6 + 3 * nc:
+                raise ValueError("invalid or truncated SOF segment")
             comps = [Component(seg[6 + 3 * k], seg[7 + 3 * k] >> 4, seg[7 + 3 * k] & 15, seg[8 + 3 * k]) for k in range(nc)]
+            if any(c.h < 1 or c.v < 1 for c in comps):
+                raise ValueError("invalid JPEG component sampling factor (0)")
             frame = (width, height, precision, comps, _SOF_NAMES[m])
         elif m == 0xDB:  # DQT: one or more tables, 8- or 16-bit
             k = 0
@@ -175,6 +181,8 @@ def parse_jpeg(data: bytes) -> JpegInfo:
                     k += 128
                 if zz.size != 64:
                     raise ValueError("truncated DQT segment")
+                if np.any(zz <= 0):
+                    raise ValueError("invalid DQT segment: zero quantisation step")
                 nat = np.empty(64, np.int64)
                 nat[ZIGZAG] = zz
                 qtables[tq] = nat.reshape(8, 8)

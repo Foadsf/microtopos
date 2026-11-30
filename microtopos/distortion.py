@@ -163,8 +163,8 @@ class RadialModel:
 
     @classmethod
     def from_json(cls, d: dict) -> RadialModel:
-        if d.get("model") != "brown-radial" or d.get("normalisation") != "half-diagonal":
-            raise ValueError(f"not a half-diagonal Brown radial model: {d.get('model')!r}, {d.get('normalisation')!r}")
+        if not isinstance(d, dict) or d.get("model") != "brown-radial" or d.get("normalisation") != "half-diagonal":
+            raise ValueError("not a half-diagonal Brown radial model")
         return cls((int(d["height"]), int(d["width"])), float(d["k1"]), float(d["k2"]))
 
 
@@ -445,7 +445,7 @@ class DistortionEstimator:
         rows = np.arange(m)
         tcols = K + 2 * np.repeat(self._pid, 2) + np.tile([0, 1], n)
         Jt = sp.csr_matrix((-np.ones(m), (rows, tcols)), shape=(m, K + 2 * len(self._pairs)))
-        Jkk = sp.csr_matrix(np.hstack([Jk, np.zeros((m, 2 * len(self._pairs)))]))
+        Jkk = sp.hstack([sp.csr_matrix(Jk), sp.csr_matrix((m, 2 * len(self._pairs)))], format="csr")
         return (Jt + Jkk).tocsr()
 
     def result(self) -> DistortionResult:
@@ -496,6 +496,8 @@ class DistortionEstimator:
         # before / after statistics over the final fit's inliers
         mag = np.hypot(e[0::2], e[1::2])
         inl = mag < OUTLIER_SCALES * ROBUST_SCALE_PX
+        if not inl.any():
+            raise ValueError("estimated distortion: no inlier matches remained after the fit")
         after = float(np.sqrt(np.mean(mag[inl] ** 2)))
         e0, _ = self._residuals(np.zeros(2), np.zeros((P, 2)), want_jac=False)
         d0 = np.stack([e0[0::2], e0[1::2]], 1)

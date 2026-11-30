@@ -91,7 +91,8 @@ class FlatEstimator:
     """
 
     def __init__(self, shape: tuple[int, int], downsample: int = 4, dark: np.ndarray | None = None,
-                 min_step_fraction: float = 0.1, saturation: float = SATURATED_LUMA):
+                 min_step_fraction: float = 0.1, saturation: float = SATURATED_LUMA,
+                 black_floor: float = BLACK_FLOOR):
         h, w = int(shape[0]), int(shape[1])
         if downsample < 1 or h // downsample < 16 or w // downsample < 16:
             raise ValueError(f"FlatEstimator needs a frame of at least 16 cells per side after downsampling, "
@@ -107,6 +108,7 @@ class FlatEstimator:
             self.dark = d if d.shape == (h, w) else cv2.resize(d, (w, h), interpolation=cv2.INTER_AREA)
         self.min_step_px = float(min_step_fraction) * min(h, w)
         self.saturation = float(saturation)
+        self.black_floor = max(float(black_floor), 1e-6)
         self._exps = _exponents(POLY_DEGREE)
         # analysis-cell centres in normalised full-frame coordinates (INTER_AREA cell i covers full-res pixels
         # i*w/gw .. (i+1)*w/gw, centre (i + 0.5) * w / gw - 0.5; pixel 0 maps to -1 and pixel w-1 to +1)
@@ -132,10 +134,10 @@ class FlatEstimator:
     def _reduce(self, img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """(mean log(raw - dark) over the valid pixels of each cell, fraction of valid pixels per cell)."""
         sig = img - self.dark if self.dark is not None else img
-        valid = (img < self.saturation) & (sig >= BLACK_FLOOR)
+        valid = (img < self.saturation) & (sig >= self.black_floor)
         if valid.any():
             self._level += float(np.mean(sig[valid]))
-        logv = np.where(valid, np.log(np.maximum(sig, BLACK_FLOOR)), 0.0).astype(np.float32)
+        logv = np.where(valid, np.log(np.maximum(sig, self.black_floor)), 0.0).astype(np.float32)
         gh, gw = self.grid
         frac = cv2.resize(valid.astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA)
         mean_log = cv2.resize(logv, (gw, gh), interpolation=cv2.INTER_AREA) / np.maximum(frac, 1e-6)

@@ -246,7 +246,8 @@ def stack_frames(frames: list[np.ndarray], colour: list[np.ndarray] | None = Non
 
     out, iters = image, 0
     if deconvolve_psf_sigma is not None:
-        out, iters = richardson_lucy(image, float(deconvolve_psf_sigma), noise_stack)
+        sigma_rl = noise_stack if math.isfinite(noise_stack) else floor / math.sqrt(max(nu, 1))
+        out, iters = richardson_lucy(image, float(deconvolve_psf_sigma), sigma_rl)
     return {"image": out.astype(np.float32), "stacked": image, "colour": col_out, "count": count, "valid": valid,
             "common_box": common_box, "frames_used": nu, "frame_indices": keep, "frames_rejected": n - nu,
             "reference": ref, "shifts": shifts, "noise_sigma_single": noise_single, "noise_sigma_stack": noise_stack,

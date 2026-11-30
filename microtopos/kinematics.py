@@ -244,7 +244,7 @@ def motion_match(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
     dx, dy, _ = phase_shift(ba, bb, win)
     ix, iy = round(dx), round(dy)
     ow, oh = w - abs(ix), h - abs(iy)
-    if ow * oh < 0.4 * w * h:
+    if ow <= 0 or oh <= 0 or ow * oh < 0.4 * w * h:
         return dx, dy, 0.0
     # phase_shift convention: b(x) = a(x - dx)
     pa = ba[max(0, -iy):max(0, -iy) + oh, max(0, -ix):max(0, -ix) + ow]

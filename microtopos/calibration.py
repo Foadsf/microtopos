@@ -73,7 +73,8 @@ class ObjectiveCalibration:
     @property
     def has_data(self) -> bool:
         """Anything measured or recorded (a revision alone, e.g. after clearing, does not count)."""
-        return bool(self.lateral_um_per_px_full or self.z_um_per_frame or self.darks or self.flats)
+        return bool(self.lateral_um_per_px_full or self.z_um_per_frame or self.darks or self.flats
+                    or self.lateral_ca or self.measured_psf or self.distortion)
 
     ASPECT_TOL = 0.01  # relative aspect-ratio difference below which two frame sizes are the same camera mode shape
 
@@ -135,9 +136,11 @@ def psf_for(cal: ObjectiveCalibration, objective: Objective, shape: tuple[int, i
     """The PSF sigma (px) to deconvolve frames of `shape` with, and where it comes from: the one measured on an
     edge for this objective and capture size, else the objective's theoretical one (optics.psf_sigma_px)."""
     m = cal.measured_psf.get(f"{shape[1]}x{shape[0]}")
-    if m and m.get("psf_sigma_px", 0) > 0:
+    if isinstance(m, dict) and isinstance(m.get("psf_sigma_px"), (int, float)) and m["psf_sigma_px"] > 0:
+        mtf50 = m.get("mtf50_cyc_per_px")
+        mtf_val = float(mtf50) if isinstance(mtf50, (int, float)) else float("nan")
         return float(m["psf_sigma_px"]), (f"measured on an edge ({m.get('date', '?')}, MTF50 "
-                                          f"{m.get('mtf50_cyc_per_px', float('nan')):.3f} cyc/px)")
+                                          f"{mtf_val:.3f} cyc/px)")
     return objective.psf_sigma_px(um_per_px), "nominal"
 
 

@@ -43,9 +43,26 @@ uv run microtopos-bench        # CPU vs OpenCL focus-measure timing with a parit
 
 Python 3.12 or newer (CI tests 3.12 and 3.13; development runs on 3.14). On Python 3.11 the Qt bindings abort with a reference-count error, so 3.11 is not supported.
 
-## Status (v0.12, November 2026)
+## Status (v0.13, November 2026)
 
-v0.12.0 adds measurements of the optics themselves, each stored per objective (or per camera) and capture size, and used from then on:
+v0.13.0 streamlines the workspace:
+
+- It opens in light mode; a saved theme preference is kept.
+- **Start Z capture** and **Record raw stream** are on the Live bar.
+- Specialised controls fold away until needed:
+  - Preview options (colour preview, white balance)
+  - Advanced camera settings (exposure, linearisation, camera response, rolling shutter, stage)
+  - Super-resolution
+  - Mosaic tools
+  - Height tools
+  - Reconstruction settings
+  - Diagnostics
+- Sessions, exports and panel layout are in the **File** and **View** menus, with the same shortcuts (Ctrl+S, Ctrl+O, Ctrl+E; Space for manual capture when no control has focus).
+- Job progress and Cancel appear below the workspace whatever panel is shown.
+- With the simulator, the XY and Z chips are hidden, because its scales are simulation truth, not a camera calibration. XY is labelled at the incoming frame size.
+- The step panel now fits its widest page on every platform. Before, a page could be cut off by a few pixels (6 px on macOS) under the middle panel.
+
+v0.12.0 added measurements of the optics themselves, each stored per objective (or per camera) and capture size, and used from then on:
 
 - **Measure sharpness from an edge** (Inspect). It runs the slanted-edge method on a straight edge (a razor blade, a stage-micrometer line) and reports MTF50 in cycles per pixel and lp/mm, against the objective's diffraction limit. Stacking and super-resolution then deconvolve with the measured blur instead of the textbook one. The previous edge fit read the blur 18 % high at σ 0.8 px. On synthetic edges the new method matches the closed form within 0.6 % in MTF50 and 0.8 % in σ.
 - **Measure colour fringes** (Objective) estimates how far red and blue are scaled and shifted against green (lateral chromatic aberration). It removes the fringes from the colour preview, the colour mosaic, colour sweeps and still images, never from the luma that heights come from. Synthetic fringes were recovered within 0.5 × 10⁻⁴ in scale and cut 6–9×.

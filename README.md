@@ -52,12 +52,24 @@ v0.14.0 adds heights in µm without the even-knob-speed assumption, and makes th
   position, `divisions × µm per division` apart, so the speed of each turn does not matter. On simulated stepped
   sweeps (10×/0.25 and 40×/0.85, five seeds each, turns of 1–3 frames at random) the height slope against the truth
   was 0.97–0.99; the even-speed hand path, given the true total travel, gave 0.86–0.99 on the same frames. Pauses
-  missed far out of focus shift the relief without changing it; a turn of the wrong size cannot be detected. Not yet
-  run on the real microscope. `microtopos-batch --stepped STEP_UM` does the same for a recording.
+  missed far out of focus shift the relief without changing it; a turn of the wrong size cannot be detected. On the
+  real microscope it has so far been run only on the shim sweeps described under knob calibration below.
+  `microtopos-batch --stepped STEP_UM` does the same for a recording.
+  A stepped sweep must be captured with Start Z capture: a focus movement the app finds on its own ends at the first
+  pause, so with Stepped sweeps ticked it is refused with that instruction. Turn in one direction only: turning back
+  makes a surface go sharp twice and adds steps that were not there (seen at 10×, where a 100 µm shim then measured
+  140 µm). The app does not yet detect this.
 - **Knob calibration**: make a stepped sweep over the edge of a shim measured with a micrometer, measure *Step height
   A→B*, press *Calibrate the knob from the step height…* and enter the thickness. The knob's µm per division is
   scaled to match and the result is rescaled; stepped heights are then CALIBRATED (a typed-in value is ESTIMATED).
-  The knob scale belongs to the stand and is kept for every objective.
+  The knob scale belongs to the stand and is kept for every objective. First calibration on the MikrOkular stand
+  (2026-12-03, 4×/0.10, 2 divisions per step, a 0.10 mm feeler-gauge blade on a caliper beam, XY NOMINAL): the blade
+  measured 130.3 µm at the typed-in 10 µm/division, giving **7.67 µm per division**. Different choices of the two
+  regions gave 123–130 µm, so take about ±3 %; a gap under the blade would add to its thickness and is not excluded.
+  A check at 10×/0.25 (1 division per step) put the base 111 ± 8 µm below the blade: the base, a ground steel beam,
+  had too little texture at 10× for more than 5–15 % valid pixels, so that check is good to about 10 % only. Between
+  two surfaces several depths of field apart nothing is in focus and pauses there can merge; keep a calibration step
+  within a few depths of field of the objective used (the 4× has 62.5 µm), or expect it to read short.
 - **Dark image after start or replug**: the MikrOkular's UVC bridge has no gain control; its automatic exposure sets
   a hidden analog gain that manual mode freezes. The capture thread now runs automatic exposure until the frames
   settle before locking manual exposure, and **Set once** does the same. Observed on the MikrOkular; the tests use a
@@ -70,7 +82,10 @@ v0.14.0 adds heights in µm without the even-knob-speed assumption, and makes th
 - **`microtopos-ctl`** drives a running window over a local socket that only the same user can open: status (chips,
   messages, result card, camera read-back), press a button by its text (also on hidden tabs), tick a box, choose the
   objective or result, record, Set Z, stepped-sweep settings, step height, knob calibration, profile, export and
-  screenshot. There is no command that runs code. `--no-control` starts the GUI without it.
+  screenshot. `status` includes the selected result's Report warnings and its z scale (stepped: the pauses found).
+  There is no command that runs code. `--no-control` starts the GUI without it.
+- **Reconstruct last sweep** keeps the last real sweep: a later focus movement too small to be a sweep no longer
+  replaces it (it did on the microscope, losing a 240-frame capture to a 92-frame refocus).
 
 v0.13.1 fixes defects found in an audit of 0.11–0.13; no feature was removed:
 

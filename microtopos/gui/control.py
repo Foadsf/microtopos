@@ -147,6 +147,12 @@ class ControlServer(QObject):
             "result_card": w.lbl_card.text(),
             "results": [h.get("label") for h in w.history],
             "selected_result": (w.result or {}).get("label"),
+            # what the Report tab lists for the selected result, and how its z was scaled
+            "result_warnings": [str(x) for x in (w.result or {}).get("warnings", [])],
+            "result_z": {**{k: (w.result or {})[k] for k in ("z_mode", "z_status", "z_step_um", "z_source",
+                                                               "z_orientation", "frames_in") if k in (w.result or {})},
+                         **({"pauses": len(w.result["stepped_pauses"])} if "stepped_pauses" in (w.result or {})
+                            else {})},
             "objective": w.obj.name,
             "objectives": [w.cmb_obj.itemText(i) for i in range(w.cmb_obj.count())],
             "tab": w.tabs.tabText(w.tabs.currentIndex()),

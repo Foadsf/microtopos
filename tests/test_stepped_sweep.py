@@ -138,7 +138,8 @@ def test_gui_reconstructs_a_stepped_capture_and_the_knob_calibration_rescales_it
     w._knob_edited()
     w.chk_stepped.setChecked(True)
     assert w.knob() == (pytest.approx(knob), "ESTIMATED", "typed in")
-    cap = SweepCapture(frames, None, (0.0, 0.0), obj.name, frames[0].shape, False, 1.0, manual=True,
+    # simulated frames: the nominal lateral scale, whatever calibration an earlier test left in the store
+    cap = SweepCapture(frames, None, (0.0, 0.0), obj.name, frames[0].shape, True, 1.0, manual=True,
                        seqs=list(range(len(frames))), optics=obj)
     w._reconstruct(cap)
     assert _wait(app, lambda: w.result is not None and not w.jobs), w.recent_messages
@@ -162,3 +163,37 @@ def test_gui_reconstructs_a_stepped_capture_and_the_knob_calibration_rescales_it
     h_after = np.nanmedian(np.abs(r2["height"] - np.nanmedian(r2["height"])))
     assert h_after / h_before == pytest.approx(1.25, rel=1e-3)
     assert r2["z_status"] == "CALIBRATED" and r2["z_step_um"] == pytest.approx(2 * knob * 1.25)
+
+
+def _cap(frames, obj, *, manual, completeness):
+    from microtopos.live import SweepCapture
+
+    return SweepCapture(frames, None, (0.0, 0.0), obj.name, frames[0].shape, True, completeness, manual=manual,
+                        seqs=list(range(len(frames))), optics=obj)
+
+
+def test_a_stepped_sweep_found_on_its_own_is_refused_with_what_to_do(window):
+    """The live engine ends a focus movement it found on its own at the first pause, so with Stepped sweeps ticked
+    such a capture holds one or two of the steps: refused with the way to capture it, never reconstructed."""
+    app, w = window
+    obj, _, _, _, step, frames = _sweep(22, "10x / 0.25")
+    w.cmb_obj.setCurrentText(obj.name)
+    w.sp_knob.setValue(round(step, 3))
+    w._knob_edited()
+    w.chk_stepped.setChecked(True)
+    w._reconstruct(_cap(frames, obj, manual=False, completeness=1.0))
+    app.processEvents()
+    assert w.result is None and not w.jobs
+    assert any("Stepped sweeps: use Start Z capture" in m for m in w.recent_messages), w.recent_messages
+
+
+def test_an_incidental_refocus_does_not_replace_the_kept_sweep(window):
+    """With automatic reconstruction off a sweep is kept for 'Reconstruct last sweep'; a later focus movement too small
+    to be a sweep (seen on the microscope 2026-12-04: a 240-frame capture replaced by a 92-frame refocus) leaves it."""
+    app, w = window
+    obj, _, _, _, _, frames = _sweep(22, "10x / 0.25")
+    w.chk_autorec.setChecked(False)
+    w._on_sweep(_cap(frames, obj, manual=True, completeness=1.0))
+    w._on_sweep(_cap(frames[:20], obj, manual=False, completeness=0.0))
+    app.processEvents()
+    assert w.btn_lastsweep.text() == f"Reconstruct last sweep ({len(frames)} frames)"

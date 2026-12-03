@@ -105,3 +105,14 @@ def test_stepped_settings_over_the_socket(window, qapp):
     assert "Step 28.5 µm" in res["knob_label"]
     assert not _ask(qapp, {"cmd": "stepped", "divisions": 0})["ok"]
     assert not _ask(qapp, {"cmd": "calibrate-knob", "reference_um": 100})["ok"]  # no stepped result selected
+
+
+def test_status_reports_the_selected_results_warnings_and_z_scale(window, qapp):
+    """What the Report tab lists, and how z was scaled (stepped: the pauses found), without a screenshot."""
+    window.result = {"label": "#7", "warnings": ["Stepped sweep: 9 pauses found in 60 frames, taken as 7.67 µm apart"],
+                     "z_mode": "stepped", "z_status": "CALIBRATED", "z_step_um": 7.67, "frames_in": 60,
+                     "stepped_pauses": [[6 * k, 6 * k + 4] for k in range(9)]}
+    r = _ask(qapp, {"cmd": "status"})["result"]
+    assert r["result_warnings"] == window.result["warnings"]
+    assert r["result_z"] == {"z_mode": "stepped", "z_status": "CALIBRATED", "z_step_um": 7.67, "frames_in": 60,
+                             "pauses": 9}

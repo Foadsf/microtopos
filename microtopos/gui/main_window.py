@@ -2985,6 +2985,11 @@ class MainWindow(QMainWindow):
         return units.label((self.result or {}).get("z_unit", "frames"))
 
     def _on_sweep(self, cap: SweepCapture):
+        if not cap.usable:
+            # an incidental refocus: say why nothing was built, but never let it replace a kept sweep
+            if self.chk_autorec.isChecked():
+                self._reconstruct(cap)
+            return
         self.last_cap = cap
         self.btn_lastsweep.setEnabled(True)
         self.btn_lastsweep.setText(f"Reconstruct last sweep ({len(cap.frames)} frames)")
@@ -3082,6 +3087,12 @@ class MainWindow(QMainWindow):
         sample_pos = np.asarray(cap.seqs, float) if cap.seqs and z is None else None
         knob_um, knob_status, knob_src = self.knob()
         if z is None and self.chk_stepped.isChecked():
+            if not cap.manual:
+                # the engine ends a detected sweep when the focus stops moving, i.e. at the first pause
+                self.notify("Stepped sweeps: use Start Z capture, turn the knob step by step, then Finish Z capture. "
+                            "A focus movement found on its own ends at the first pause: not reconstructed.",
+                            "warning")
+                return
             if knob_um <= 0:
                 self.notify("Stepped sweeps need the knob's µm per division (Z scale step): not reconstructed.",
                             "warning")

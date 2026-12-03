@@ -4,6 +4,9 @@
     microtopos-ctl press "Reset mosaic"
     microtopos-ctl record on
     microtopos-ctl set-z 180 --direction up --result "#3"
+    microtopos-ctl stepped on --divisions 2 --knob-um 10
+    microtopos-ctl step-height 0 0 200 300  400 0 600 300
+    microtopos-ctl calibrate-knob 102
     microtopos-ctl export gsf ~/height.gsf
     microtopos-ctl raw '{"cmd": "profile", "x0": 0, "y0": 0, "x1": 700, "y1": 0}'
 
@@ -100,6 +103,16 @@ def main(argv=None):
     p.add_argument("fmt", choices=["gsf", "tiff", "stl"])
     p.add_argument("path")
     p.add_argument("--result")
+    p = sub.add_parser("stepped", help="stepped sweeps: on/off, divisions per step, typed knob scale")
+    p.add_argument("on", nargs="?", type=_onoff)
+    p.add_argument("--divisions", type=int)
+    p.add_argument("--knob-um", dest="knob_um", type=float, help="µm per division (typed in: ESTIMATED)")
+    p = sub.add_parser("step-height", help="step height A->B on the selected result; rectangles in µm")
+    p.add_argument("a", type=float, nargs=4, metavar=("AX0", "AY0", "AX1", "AY1"))
+    p.add_argument("b", type=float, nargs=4, metavar=("BX0", "BY0", "BX1", "BY1"))
+    p.add_argument("--result")
+    sub.add_parser("calibrate-knob", help="set the knob scale so the last step height equals this (µm)"
+                   ).add_argument("reference_um", type=float)
     p = sub.add_parser("profile")
     for k in ("x0", "y0", "x1", "y1"):
         p.add_argument(k, type=float)

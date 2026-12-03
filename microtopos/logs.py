@@ -37,7 +37,9 @@ _fault_file = None  # kept open for faulthandler for the life of the process
 
 
 def default_log_dir() -> Path:
-    """The per-user log folder (see the module docstring)."""
+    """The per-user log folder (see the module docstring); MICROTOPOS_LOG_DIR overrides it (the tests set it)."""
+    if os.environ.get("MICROTOPOS_LOG_DIR"):
+        return Path(os.environ["MICROTOPOS_LOG_DIR"])
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         return base / "MicroTopos" / "logs"

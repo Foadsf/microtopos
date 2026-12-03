@@ -93,3 +93,15 @@ def test_screenshot_renders_the_window(window, qapp, tmp_path):
     p = tmp_path / "w.png"
     r = _ask(qapp, {"cmd": "screenshot", "path": str(p)})
     assert r["ok"] and p.stat().st_size > 1000 and p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_stepped_settings_over_the_socket(window, qapp):
+    """Stepped sweeps, divisions and a typed knob scale are set and read back; a typed scale is an ESTIMATE."""
+    r = _ask(qapp, {"cmd": "stepped", "on": True, "divisions": 3, "knob_um": 9.5})
+    assert r["ok"], r
+    res = r["result"]
+    assert res["stepped"] and res["divisions"] == 3 and res["knob_um_per_div"] == 9.5
+    assert res["knob_status"] == "ESTIMATED" and window.chk_stepped.isChecked()
+    assert "Step 28.5 µm" in res["knob_label"]
+    assert not _ask(qapp, {"cmd": "stepped", "divisions": 0})["ok"]
+    assert not _ask(qapp, {"cmd": "calibrate-knob", "reference_um": 100})["ok"]  # no stepped result selected

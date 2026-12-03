@@ -43,7 +43,34 @@ uv run microtopos-bench        # CPU vs OpenCL focus-measure timing with a parit
 
 Python 3.12 or newer (CI tests 3.12 and 3.13; development runs on 3.14). On Python 3.11 the Qt bindings abort with a reference-count error, so 3.11 is not supported.
 
-## Status (v0.13, November 2026)
+## Status (v0.14, December 2026)
+
+v0.14.0 adds heights in µm without the even-knob-speed assumption, and makes the app observable and scriptable:
+
+- **Stepped sweeps** (Z scale step): turn the fine focus by the same number of scale divisions, let go for about a
+  second, repeat through focus, with Start Z capture on. Each pause is detected from the focus tiles and is one z
+  position, `divisions × µm per division` apart, so the speed of each turn does not matter. On simulated stepped
+  sweeps (10×/0.25 and 40×/0.85, five seeds each, turns of 1–3 frames at random) the height slope against the truth
+  was 0.97–0.99; the even-speed hand path, given the true total travel, gave 0.86–0.99 on the same frames. Pauses
+  missed far out of focus shift the relief without changing it; a turn of the wrong size cannot be detected. Not yet
+  run on the real microscope. `microtopos-batch --stepped STEP_UM` does the same for a recording.
+- **Knob calibration**: make a stepped sweep over the edge of a shim measured with a micrometer, measure *Step height
+  A→B*, press *Calibrate the knob from the step height…* and enter the thickness. The knob's µm per division is
+  scaled to match and the result is rescaled; stepped heights are then CALIBRATED (a typed-in value is ESTIMATED).
+  The knob scale belongs to the stand and is kept for every objective.
+- **Dark image after start or replug**: the MikrOkular's UVC bridge has no gain control; its automatic exposure sets
+  a hidden analog gain that manual mode freezes. The capture thread now runs automatic exposure until the frames
+  settle before locking manual exposure, and **Set once** does the same. Observed on the MikrOkular; the tests use a
+  fake camera that models the hidden gain.
+- **Reset mosaic** clears the insets too, unless *Keep insets on reset* is ticked. Changing the objective keeps them.
+- **Log file**: what the GUI, the engine, the camera and the mosaic tracker do is logged to
+  `~/.local/state/MicroTopos/logs/microtopos.log` (Windows `%LOCALAPPDATA%\MicroTopos\logs`, macOS
+  `~/Library/Logs/MicroTopos`), rotated at 5 MB; `--debug` adds per-frame detail. Uncaught exceptions in any thread
+  are logged with their traceback, and a crash inside Qt or OpenCV leaves its stack in `microtopos-faults.log`.
+- **`microtopos-ctl`** drives a running window over a local socket that only the same user can open: status (chips,
+  messages, result card, camera read-back), press a button by its text (also on hidden tabs), tick a box, choose the
+  objective or result, record, Set Z, stepped-sweep settings, step height, knob calibration, profile, export and
+  screenshot. There is no command that runs code. `--no-control` starts the GUI without it.
 
 v0.13.1 fixes defects found in an audit of 0.11–0.13; no feature was removed:
 
@@ -216,7 +243,9 @@ The left panel is a checklist; each step shows a status chip.
 5. **Z scale**: the knob has no encoder. A hand sweep's heights are *relative focus progression* in camera frames
    (constant knob speed assumed), with an unknown direction unless you state it. *Set Z…* binds the knob travel
    and direction to one sweep (CALIBRATED, that sweep only). A stored µm-per-frame value, or the experimental DOF
-   ruler, is applied to later sweeps as ESTIMATED.
+   ruler, is applied to later sweeps as ESTIMATED. With **Stepped sweeps** ticked, a sweep made of equal turns and
+   pauses is measured in µm from the knob's µm per division (typed in: ESTIMATED; calibrated against a shim step:
+   CALIBRATED); the page shows the step as a fraction of the objective's depth of field (about 0.3 is good).
 6. **Inspect**: move X-Y to grow the mosaic; turn the fine focus slowly from clearly below to clearly above the
    surface and stop. The sweep is detected, checked for completeness and reconstructed in the background
    (or only kept, with "Reconstruct sweeps automatically" off; "Reconstruct last sweep" builds it on demand).
@@ -309,7 +338,10 @@ Real specimen (`--real recordings/…`, texture and noise from the Bresser camer
 ## Known limits (stated, not hidden)
 
 - Manual Z: a hand sweep assumes a constant knob speed while moving; its scale holds for that sweep only, and its
-  sign is unknown unless stated. A measured Z (the stage drivers) removes this, but it has only been exercised with
+  sign is unknown unless stated. A stepped sweep removes the speed assumption but relies on every turn being the
+  stated number of divisions and every pause lasting at least 3 frames; a hesitation of 3 frames inside a turn
+  counts as a pause. Its knob calibration is only as good as the shim's thickness, its flatness on the base, and
+  the step fit (reported as a standard error). A measured Z (the stage drivers) removes this, but it has only been exercised with
   the simulator and a fake Grbl, and a stage that settles or jitters in z is handled only for repeated labels: equal
   z runs are merged into one frame, jitter inside a position is not modelled.
 - Physical accuracy, uncertainty and ISO/ASTM equivalence are not established: no certified flatness, step-height,

@@ -256,6 +256,60 @@ class ControlServer(QObject):
         self.w._apply_result_z(r, float(travel_um), label, bool(keep))
         return {"result": r.get("label"), "travel_um": float(travel_um), "direction": label, "keep": bool(keep)}
 
+    def cmd_stepped(self, on: bool | None = None, divisions: int | None = None, knob_um: float | None = None):
+        """Stepped sweeps on/off, divisions per step, and a typed knob scale (µm per division; ESTIMATED). Returns the
+        settings and the knob's status and source."""
+        w = self.w
+        if divisions is not None:
+            if not 1 <= int(divisions) <= 200:
+                return False, "divisions must be 1..200"
+            w.sp_step_div.setValue(int(divisions))
+        if knob_um is not None:
+            if not 0 <= float(knob_um) <= 1000:
+                return False, "knob_um must be 0..1000 (0 = unknown)"
+            w.sp_knob.setValue(float(knob_um))
+            w._knob_edited()
+        if on is not None:
+            w.chk_stepped.setChecked(bool(on))
+        um, status, src = w.knob()
+        return {"stepped": w.chk_stepped.isChecked(), "divisions": w.sp_step_div.value(), "knob_um_per_div": um,
+                "knob_status": status, "knob_source": src, "knob_label": w.lbl_knob.text()}
+
+    def cmd_step_height(self, a: list, b: list, result: str | None = None):
+        """'Step height A→B' on the selected (or `result`) height map: a and b are rectangles [x0, y0, x1, y1] in µm
+        (A the base, B the raised part). Returns the step and its standard error."""
+        w = self.w
+        if result is not None:
+            sel = self.cmd_result(result)
+            if isinstance(sel, tuple):
+                return sel
+        if w.result is None:
+            return False, "no result selected"
+        for roi, rect in ((w.step_roi_a, a), (w.step_roi_b, b)):
+            x0, y0, x1, y1 = (float(v) for v in rect)
+            if x1 <= x0 or y1 <= y0:
+                return False, "a rectangle is [x0, y0, x1, y1] with x1 > x0 and y1 > y0 (µm)"
+            roi.setPos([x0, y0], finish=False)
+            roi.setSize([x1 - x0, y1 - y0])
+        w.last_step = None
+        w._measure_step_roi()
+        m = w.last_step
+        if m is None:
+            return False, (list(w.recent_messages) or ["step height not measured"])[-1]
+        return {"step_height": m["step_height"], "standard_error": m["standard_error"], "pixels_a": m["pixels_a"],
+                "pixels_b": m["pixels_b"], "unit": w.result.get("z_unit"), "readout": w.lbl_height.text()}
+
+    def cmd_calibrate_knob(self, reference_um: float):
+        """Correct the knob's µm per division so that the last step height of the selected stepped-sweep result equals
+        `reference_um` (the shim thickness from the micrometer); rescales that result."""
+        if not 0 < float(reference_um) <= 10000:
+            return False, "reference_um must be within 0..10000"
+        ok, msg = self.w._calibrate_knob(float(reference_um))
+        if not ok:
+            return False, msg
+        um, status, src = self.w.knob()
+        return {"knob_um_per_div": um, "knob_status": status, "knob_source": src}
+
     def cmd_profile(self, x0: float, y0: float, x1: float, y1: float):
         """Put the Height tab's profile line from (x0, y0) to (x1, y1) µm and return its readout."""
         w = self.w

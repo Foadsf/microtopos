@@ -82,6 +82,22 @@ def _fresh_settings(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("MICROTOPOS_SETTINGS_DIR", str(tmp_path_factory.mktemp("settings")))
 
 
+@pytest.fixture(autouse=True)
+def _logs_away_from_the_user(tmp_path_factory, monkeypatch):
+    """A command-line entry point a test calls (microtopos-batch) sets up logging: into a temporary folder, and the
+    handlers are removed afterwards so that no test writes into the next one's log."""
+    import logging
+
+    from microtopos import logs
+
+    monkeypatch.setenv("MICROTOPOS_LOG_DIR", str(tmp_path_factory.mktemp("logs")))
+    yield
+    root = logging.getLogger(logs.ROOT)
+    for h in [h for h in root.handlers if getattr(h, logs._HANDLER_TAG, False)]:
+        root.removeHandler(h)
+        h.close()
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """After each test (once pytest has dropped its fixture values), delete the MicroTopos windows it closed. A

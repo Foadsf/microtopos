@@ -144,6 +144,87 @@ def find_reversal(tiles: np.ndarray, min_prominence: float = 0.5, min_arm: int =
     return find_optical_reversal(tiles)
 
 
+@dataclass
+class Plateaus:
+    """The still runs of a stepped sweep (sff.find_plateaus): frame index ranges [a, b), in capture order."""
+
+    runs: list[tuple[int, int]]
+    change: np.ndarray  # focus change of each frame from the one before (change[0] = 0), in units of the threshold
+    noise: float  # the still-frame change level the threshold was derived from
+    moves: list[int]  # frames between consecutive runs (how long each turn of the knob took)
+
+
+# A frame belongs to a pause when its focus change from each of the PLATEAU_LAGS frames before it stays below
+# PLATEAU_NOISE_FACTOR times the still level. The still level is a low percentile of all the frame-to-frame changes,
+# because in a stepped sweep most frames are still. Comparing over two frames as well as one catches a turn that is
+# spread thinly over several frames. Measured on the MikrOkular at 4x (sweep of 2026-12-03, 36 tiles at 320 px): still
+# frames 0.006-0.011, turning the knob 0.01-0.11 (log band-pass energy, RMS over tiles).
+PLATEAU_NOISE_PERCENTILE = 20
+PLATEAU_NOISE_FACTOR = 2.0
+PLATEAU_LAGS = (1, 2)
+PLATEAU_MIN_STILL = 3  # consecutive still frames that make a pause (shorter ones are hesitations within a turn)
+PLATEAU_WIDTH = 320  # px and PLATEAU_GRID tiles: the same focus tiles zstack.reconstruct segments a sweep with
+PLATEAU_GRID = 6
+
+
+def find_plateaus(frames, min_still: int = PLATEAU_MIN_STILL) -> Plateaus:
+    """Pauses of a stepped hand sweep: the focus knob turned a fixed amount, released, turned again.
+
+    Each frame is reduced to PLATEAU_WIDTH px and described by the log band-pass energy of PLATEAU_GRID x PLATEAU_GRID
+    tiles (focus.tile_scores). While the knob is still, those change only by camera noise; a turn moves the focus and
+    changes them. A run of at least `min_still` frames that each differ from their predecessors by less than the
+    threshold is one pause, i.e. one z position. Far out of focus a turn may change too little to be seen: the two
+    pauses then merge into one, which shifts every later z by one step (the relief keeps its shape).
+    """
+    from .focus import tile_scores
+
+    n = len(frames)
+    if n < 2:
+        return Plateaus([(0, n)] if n else [], np.zeros(n), 0.0, [])
+    h, w = frames[0].shape[:2]
+    sw, sh = PLATEAU_WIDTH, max(PLATEAU_GRID, round(h * PLATEAU_WIDTH / w))
+    v = np.array([np.log(tile_scores(cv2.resize(np.asarray(fr, np.float32), (sw, sh), interpolation=cv2.INTER_AREA),
+                                     grid=PLATEAU_GRID) + 1e-6) for fr in frames])
+
+    def change(lag):
+        d = np.full(n, np.inf)
+        d[lag:] = np.sqrt(np.mean((v[lag:] - v[:-lag]) ** 2, axis=1))
+        return d
+
+    d1 = change(1)
+    noise = float(np.percentile(d1[1:], PLATEAU_NOISE_PERCENTILE))
+    thr = PLATEAU_NOISE_FACTOR * noise
+    if thr <= 0:
+        return Plateaus([(0, n)], np.zeros(n), noise, [])
+    # frame k continues the pause of frame k-1 when it is close to k-1 and (if k-2 is in the same pause) to k-2
+    still = np.zeros(n, bool)
+    runs, a = [], 0
+    for k in range(1, n + 1):
+        if k < n:
+            still[k] = d1[k] < thr and all(change_k < thr for change_k in
+                                           (float(np.sqrt(np.mean((v[k] - v[k - lag]) ** 2)))
+                                            for lag in PLATEAU_LAGS[1:] if k - lag >= a))
+        if k == n or not still[k]:
+            if k - a >= min_still:
+                runs.append((a, k))
+            a = k
+    # A noise spike inside a pause splits it in two, which would count one turn too many. Neighbouring runs whose
+    # MEAN focus vectors agree to within the threshold scaled to their lengths are one position: merge them.
+    merged: list[tuple[int, int]] = []
+    for a1, b1 in runs:
+        if merged:
+            a0, b0 = merged[-1]
+            dist = float(np.sqrt(np.mean((v[a0:b0].mean(0) - v[a1:b1].mean(0)) ** 2)))
+            if dist < thr * np.sqrt((1 / (b0 - a0) + 1 / (b1 - a1)) / 2):
+                merged[-1] = (a0, b1)  # one position (the spike frames between are averaged in too)
+                continue
+        merged.append((a1, b1))
+    runs = merged
+    d1[0] = 0.0
+    moves = [nxt[0] - cur[1] for cur, nxt in itertools.pairwise(runs)]
+    return Plateaus(runs, d1 / thr, noise, moves)
+
+
 def drop_pauses(tiles: np.ndarray, rel: float = 0.25) -> np.ndarray:
     """Indices to keep when z is unknown: consecutive frames whose tile vectors barely change are a pause."""
     v = np.log(tiles + 1e-6)

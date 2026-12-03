@@ -7,10 +7,10 @@ are delivered through callbacks, which the GUI marshals onto its own thread.
 from __future__ import annotations
 
 import collections
+import logging
 import math
 import threading
 import time
-import traceback
 from dataclasses import dataclass, field
 
 import cv2
@@ -47,6 +47,8 @@ from .mosaic import (
 from .optics import Objective
 from .registration import register_pair
 from .stage import StageReadout
+
+_log = logging.getLogger(__name__)
 
 PREVIEW_W = 640
 MAX_SWEEP_FRAMES = 240  # beyond this, the sweep is thinned 2:1 (keeps the full z range)
@@ -200,7 +202,7 @@ class LiveEngine:
         self.sync_callbacks = False  # True: call on_sweep in the engine thread (deterministic batch processing)
         self._lock = threading.Lock()
         self._snap = Snapshot()
-        self.verbose = False  # also print the event log to stdout (--verbose)
+        self.verbose = False  # kept for callers; the console shows the log with -v (microtopos.logs)
         self._running = False
         self._thread = None
         self._last_seq = -1
@@ -716,11 +718,11 @@ class LiveEngine:
         else:
             threading.Thread(target=self.on_sweep, args=(cap,), daemon=True, name=SWEEP_THREAD_NAME).start()
 
-    def log(self, text: str, seq: int = 0):
+    def log(self, text: str, seq: int = 0, level: int = logging.INFO):
+        """An engine event: kept for Diagnostics and written to the log (microtopos.logs)."""
         line = f"{time.perf_counter() - self._t0:7.1f}s #{seq:<5d} {text}"
         self.events.append(line)  # shown in Diagnostics
-        if self.verbose:
-            print(line, flush=True)
+        _log.log(level, "#%d %s", seq, text)
 
     def mosaic_image(self):
         """Latest mosaic rendering, prepared by the engine thread:
@@ -799,9 +801,9 @@ class LiveEngine:
                 except Exception as e:  # noqa: BLE001 - one bad frame must not kill the engine
                     self.errors += 1
                     self.error = f"{type(e).__name__}: {e}"
-                    self.log(f"processing error ({self.errors}): {self.error}", seq)
-                    if self.verbose:
-                        traceback.print_exc()
+                    self.log(f"processing error ({self.errors}): {self.error}", seq, logging.ERROR)
+                    if self.errors <= 3:  # the first few with their traceback; a bad frame can repeat every frame
+                        _log.error("traceback of processing error %d", self.errors, exc_info=True)
                     self._snap = Snapshot(**{**self._snap.__dict__, "engine_error": self.error})
             src.consumed(seq)
             if render is not None:  # render outside the lock: controls never wait for it

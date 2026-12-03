@@ -1,0 +1,95 @@
+"""The control socket (gui/control.py + microtopos-ctl): a script drives a real window through a real local socket."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+import pyqtgraph as pg
+import pytest
+from PySide6.QtCore import QStandardPaths
+from PySide6.QtWidgets import QApplication
+
+from microtopos import ctl
+from microtopos.gui.control import ControlServer
+from microtopos.gui.main_window import MainWindow
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    QStandardPaths.setTestModeEnabled(True)
+    app = QApplication.instance() or QApplication([])
+    pg.setConfigOptions(imageAxisOrder="row-major")
+    yield app
+
+
+@pytest.fixture
+def window(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "run"))
+    w = MainWindow(simulator_only=True)
+    w.control = ControlServer(w)
+    assert w.control.start()
+    w.show()
+    for _ in range(20):
+        qapp.processEvents()
+    yield w
+    w.close()
+    qapp.processEvents()
+
+
+def _ask(qapp, req: dict, timeout=20.0) -> dict:
+    """Send `req` from another thread (as microtopos-ctl would, from another process) while the GUI loop runs."""
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", ctl.request(req, timeout=timeout)))
+    t.start()
+    t0 = time.time()
+    while t.is_alive() and time.time() - t0 < timeout:
+        qapp.processEvents()
+        time.sleep(0.005)
+    t.join(1)
+    assert "r" in out, "no reply"
+    return out["r"]
+
+
+def test_status_and_refusals_over_the_socket(window, qapp):
+    pointer = ctl.runtime_dir() / "control-latest"
+    assert pointer.read_text().strip() == window.control.name and os.path.exists(window.control.name)
+    r = _ask(qapp, {"cmd": "status"})
+    assert r["ok"] and r["result"]["objective"] == window.obj.name and r["result"]["tab"] == "Live"
+    assert r["result"]["recording"] is False and "keyframes" in r["result"]["mosaic"]
+    bad = _ask(qapp, {"cmd": "format-disk"})
+    assert not bad["ok"] and "unknown command 'format-disk'" in bad["error"] and "status" in bad["error"]
+    assert not _ask(qapp, {"cmd": "press", "text": "No such button"})["ok"]
+    assert not _ask(qapp, {"cmd": "record", "on": True})["ok"]  # the simulator has no raw stream to record
+
+
+def test_objective_and_tab_commit_where_accessibility_could_not(window, qapp):
+    """Over AT-SPI a QComboBox choice is selected but never committed (measured 2026-11-14); here it is."""
+    other = next(window.cmb_obj.itemText(i) for i in range(window.cmb_obj.count())
+                 if window.cmb_obj.itemText(i) != window.obj.name)
+    r = _ask(qapp, {"cmd": "objective", "name": other})
+    assert r["ok"] and window.obj.name == other and window.engine.objective.name == other
+    r = _ask(qapp, {"cmd": "tab", "name": "Mosaic"})
+    assert r["ok"] and window.tabs.tabText(window.tabs.currentIndex()) == "Mosaic"
+    assert not _ask(qapp, {"cmd": "tab", "name": "Nowhere"})["ok"]
+
+
+def test_press_reaches_a_button_on_a_hidden_tab_and_messages_are_reported(window, qapp):
+    """Reset mosaic sits on the Mosaic tab; the Live tab is shown. The press acts, and status repeats what the user
+    was told."""
+    assert window.tabs.tabText(window.tabs.currentIndex()) == "Live"
+    gen = window.engine.mosaic_generation
+    r = _ask(qapp, {"cmd": "press", "text": "Reset mosaic"})
+    assert r["ok"] and window.engine.mosaic_generation == gen + 1  # restarted (the live simulator refills it)
+    st = _ask(qapp, {"cmd": "status"})["result"]
+    assert st["recent_messages"][-1].endswith("info: Mosaic cleared.")
+
+
+def test_screenshot_renders_the_window(window, qapp, tmp_path):
+    p = tmp_path / "w.png"
+    r = _ask(qapp, {"cmd": "screenshot", "path": str(p)})
+    assert r["ok"] and p.stat().st_size > 1000 and p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"

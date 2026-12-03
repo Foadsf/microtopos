@@ -1,0 +1,134 @@
+"""`microtopos-ctl`: send one command to a running MicroTopos window over its control socket (gui/control.py).
+
+    microtopos-ctl status
+    microtopos-ctl press "Reset mosaic"
+    microtopos-ctl record on
+    microtopos-ctl set-z 180 --direction up --result "#3"
+    microtopos-ctl export gsf ~/height.gsf
+    microtopos-ctl raw '{"cmd": "profile", "x0": 0, "y0": 0, "x1": 700, "y1": 0}'
+
+Prints the reply's result as JSON; exit 0 when the window did it, 1 when it refused (the reason on stderr), 2 when
+no window answered. Uses only the standard library (a Unix-domain socket; Windows named pipes are opened as files).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import tempfile
+from pathlib import Path
+
+
+def runtime_dir() -> Path:
+    """Where control sockets and their pointer file live: $XDG_RUNTIME_DIR (per-user, mode 0700) where it exists."""
+    base = os.environ.get("XDG_RUNTIME_DIR") if sys.platform.startswith("linux") else None
+    return Path(base or tempfile.gettempdir()) / "MicroTopos"
+
+
+def server_name(pid: int) -> str:
+    """The window's QLocalServer name: a full socket path on POSIX, a pipe name on Windows."""
+    if sys.platform == "win32":
+        return f"microtopos-control-{pid}"
+    return str(runtime_dir() / f"control-{pid}.sock")
+
+
+def _find(pid: int | None) -> str:
+    if pid is not None:
+        return server_name(pid)
+    pointer = runtime_dir() / "control-latest"
+    if not pointer.exists():
+        raise FileNotFoundError(f"no MicroTopos window with a control socket (no {pointer})")
+    return pointer.read_text(encoding="utf-8").strip()
+
+
+def request(req: dict, pid: int | None = None, timeout: float = 30.0) -> dict:
+    """Send one request, return the reply dict."""
+    name = _find(pid)
+    data = (json.dumps(req) + "\n").encode()
+    if sys.platform == "win32":
+        with open(rf"\\.\pipe\{name}", "r+b", buffering=0) as f:
+            f.write(data)
+            line = f.readline()
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(name)
+            s.sendall(data)
+            line = b""
+            while not line.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                line += chunk
+    return json.loads(line)
+
+
+def _onoff(v: str) -> bool:
+    if v.lower() in ("on", "true", "1", "yes"):
+        return True
+    if v.lower() in ("off", "false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError("on or off")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="microtopos-ctl", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--pid", type=int, help="the window's process (default: the newest window)")
+    ap.add_argument("--timeout", type=float, default=30.0)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("status", "help", "reset-mosaic"):
+        sub.add_parser(name)
+    p = sub.add_parser("buttons")
+    p.add_argument("--all", action="store_true", help="also buttons on hidden tabs and pages")
+    sub.add_parser("press").add_argument("text")
+    p = sub.add_parser("check")
+    p.add_argument("text")
+    p.add_argument("on", type=_onoff)
+    sub.add_parser("tab").add_argument("name")
+    sub.add_parser("objective").add_argument("name")
+    sub.add_parser("result").add_argument("id", help='"#N"')
+    sub.add_parser("record").add_argument("on", type=_onoff)
+    p = sub.add_parser("set-z")
+    p.add_argument("travel_um", type=float)
+    p.add_argument("--direction", default="unknown", choices=["up", "down", "unknown"])
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--result")
+    p = sub.add_parser("export")
+    p.add_argument("fmt", choices=["gsf", "tiff", "stl"])
+    p.add_argument("path")
+    p.add_argument("--result")
+    p = sub.add_parser("profile")
+    for k in ("x0", "y0", "x1", "y1"):
+        p.add_argument(k, type=float)
+    p = sub.add_parser("exposure")
+    p.add_argument("value", nargs="?", type=int)
+    p.add_argument("--auto", action="store_true")
+    sub.add_parser("screenshot").add_argument("path")
+    sub.add_parser("raw").add_argument("json", help="a request object, e.g. '{\"cmd\": \"status\"}'")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "raw":
+        req = json.loads(a.json)
+    else:
+        req = {k: v for k, v in vars(a).items() if k not in ("pid", "timeout") and v is not None}
+        if a.cmd in ("export", "screenshot"):
+            req["path"] = str(Path(os.path.expanduser(req["path"])).absolute())
+        if a.cmd == "buttons":
+            req["all"] = bool(req.get("all"))
+    try:
+        reply = request(req, a.pid, a.timeout)
+    except (OSError, ValueError) as e:
+        print(f"microtopos-ctl: no answer: {e}", file=sys.stderr)
+        sys.exit(2)
+    if reply.get("ok"):
+        print(json.dumps(reply.get("result"), indent=2, ensure_ascii=False, default=str))
+        sys.exit(0)
+    print(f"microtopos-ctl: {reply.get('error')}", file=sys.stderr)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

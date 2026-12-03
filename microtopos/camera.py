@@ -7,6 +7,7 @@ causes a backlog, it just skips frames. `latest()` returns (frame_bgr, timestamp
 from __future__ import annotations
 
 import glob
+import logging
 import math
 import os
 import re
@@ -23,6 +24,8 @@ import numpy as np
 from .optics import Objective
 from .simulator import SpecimenSimulator
 from .stage import StageError, StageReadout
+
+_log = logging.getLogger(__name__)
 
 # Capture sizes offered when the device cannot be asked for its own list (no v4l2-ctl: Windows, macOS). The driver
 # rounds a size it does not have to one it has; the GUI shows the size actually delivered in "Device reports".
@@ -149,6 +152,7 @@ class V4L2Controls:
                 self.last_error = None
             except (subprocess.SubprocessError, OSError) as e:
                 self.last_error = str(e)
+                _log.warning("v4l2-ctl --list-ctrls on %s failed: %s", self.path, e)
                 return {}
         ctrls = {}
         for line in out.splitlines():
@@ -166,16 +170,48 @@ class V4L2Controls:
         with self._lock:
             for k, v in values.items():
                 try:
-                    subprocess.run(["v4l2-ctl", "-d", self.path, f"--set-ctrl={k}={int(v)}"],
-                                   capture_output=True, timeout=3, check=False)
+                    r = subprocess.run(["v4l2-ctl", "-d", self.path, f"--set-ctrl={k}={int(v)}"],
+                                       capture_output=True, text=True, timeout=3, check=False)
                 except (subprocess.SubprocessError, OSError) as e:
                     self.last_error = str(e)
+                    _log.warning("v4l2-ctl %s: setting %s=%s failed: %s", self.path, k, int(v), e)
                     return {}
+                if r.returncode:
+                    _log.warning("v4l2-ctl %s: setting %s=%s exited %d: %s", self.path, k, int(v), r.returncode,
+                                 (r.stderr or r.stdout).strip())
+                else:
+                    _log.debug("v4l2-ctl %s: set %s=%s", self.path, k, int(v))
         cur = self.list()
-        return {k: cur.get(k, {}).get("value") for k in values}
+        got = {k: cur.get(k, {}).get("value") for k in values}
+        _log.debug("v4l2-ctl %s: device reports %s", self.path, got)
+        return got
 
 
 CAPTURE_THREAD_PREFIX = "capture:"  # a source's thread is named after it, so a thread left running is traceable
+
+# Hidden gain. Some UVC cameras expose an exposure time but no gain control, while their own automatic exposure sets
+# an analog gain as well; switching to manual exposure keeps whatever gain the last automatic run chose. Measured on
+# the Bresser MikrOkular (Alcor 053a:9230 bridge, OV2710 sensor, 2026-12-03): after its automatic exposure had metered
+# a bright image, manual 31.2 ms gave 1.1 DN on a scene that reads 11 DN after metering the scene itself, and no
+# manual exposure time (up to 73.8 ms) brought the image back; only a USB replug (the camera starts in automatic
+# exposure) or a short automatic run did. So before manual exposure is locked, the camera's automatic exposure runs
+# on the current scene until the brightness settles ("gain priming"), at every stream start and reconnect and when
+# asked (Set once). The settle rule follows the exposure bracket's: the last few frame means agree within a few %.
+GAIN_PRIME_AUTO_MODE = 3  # V4L2_EXPOSURE_APERTURE_PRIORITY: the automatic mode UVC cameras offer (and _apply_controls uses)
+GAIN_PRIME_MIN_FRAMES = 6
+GAIN_PRIME_SETTLE_FRAMES = 5
+GAIN_PRIME_SETTLE_REL = 0.03
+GAIN_PRIME_MAX_FRAMES = 50  # 4 s at the MikrOkular's 12.5 fps; the lock goes ahead unsettled after that (and says so)
+
+
+def _frame_mean(raw) -> float | None:
+    """Mean grey level of a camera buffer: MJPEG bytes (1-D or a single row) or a decoded image."""
+    if raw is None:
+        return None
+    if raw.ndim == 3 or (raw.ndim == 2 and raw.shape[0] > 1):
+        return float(raw[::8, ::8].mean())
+    img = cv2.imdecode(raw.reshape(-1), cv2.IMREAD_REDUCED_GRAYSCALE_8)
+    return None if img is None else float(img.mean())
 
 
 class FrameSource:
@@ -271,6 +307,7 @@ class CameraSource(FrameSource):
         self._ctrl_lock = threading.Lock()
         self._want: tuple[int | None, bool] | None = None
         self._apply_pending = False
+        self._prime_requested = False  # run the camera's automatic exposure before the next manual lock (GAIN_PRIME_*)
         self.applied: dict = {}  # what the device reported after the last time the controls were applied
         self.applied_seq = 0  # incremented every time `applied` is replaced (the GUI refreshes its readback on it)
 
@@ -302,6 +339,7 @@ class CameraSource(FrameSource):
             "size": f"{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}",
             "fps_nominal": cap.get(cv2.CAP_PROP_FPS), "backend": cap.getBackendName(),
         }
+        _log.info("camera %s opened (requested %dx%d@%d): %s", self.info.name, *self.req, self.readback)
         return cap
 
     def exposure_range(self) -> tuple[int, int] | None:
@@ -328,22 +366,63 @@ class CameraSource(FrameSource):
                 return dict(self.applied)
         return self._apply_now()
 
-    def _apply_now(self, cap=None) -> dict:
+    def request_gain_prime(self) -> bool:
+        """Let the camera's automatic exposure choose its gain on the current scene before manual exposure is
+        locked again (see GAIN_PRIME_*). While streaming, the capture thread does it with its next frame and then
+        replaces `applied` (with a "gain_primed" entry) and increments `applied_seq`; frames read meanwhile are not
+        published; returns True. Not streaming: nothing to do now (the next stream start primes anyway); False."""
+        with self._ctrl_lock:
+            if not self._running:
+                return False
+            self._prime_requested = True
+            self._apply_pending = True
+            return True
+
+    def _apply_now(self, cap=None, prime: bool = False) -> dict:
         """Apply the latest request to the device and publish what it reports. The lock is not held during I/O;
         a request that arrives meanwhile leaves `_apply_pending` set and is applied on the next call."""
         with self._ctrl_lock:
             self._apply_pending = False
             want = self._want
+            prime = prime or self._prime_requested
+            self._prime_requested = False
         try:
-            applied = self._apply_controls(cap, want)
+            applied = self._apply_controls(cap, want, prime)
         except Exception as e:  # noqa: BLE001 - a missing control must not stop the stream
             applied = {"error": str(e)}
+            _log.exception("camera %s: applying controls %s failed", self.camera_name, want)
+        _log.info("camera %s: controls %s applied%s; device reports %s", self.camera_name, want,
+                  " with gain priming" if prime else "", applied)
         with self._ctrl_lock:
             self.applied = applied
             self.applied_seq += 1
         return dict(applied)
 
-    def _apply_controls(self, cap=None, want: tuple[int | None, bool] | None = None) -> dict:
+    def _prime_gain(self, cap) -> str:
+        """Run the camera's automatic exposure on the frames now arriving until their mean brightness settles
+        (GAIN_PRIME_*), so the gain that manual exposure then keeps suits this scene. Frames read here are dropped.
+        Returns a short report for the device read-back."""
+        self.controls.set(auto_exposure=GAIN_PRIME_AUTO_MODE)
+        means: list[float] = []
+        misses = 0
+        while len(means) < GAIN_PRIME_MAX_FRAMES and misses < GAIN_PRIME_MAX_FRAMES and self._running:
+            ok, raw = cap.read()
+            m = _frame_mean(raw) if ok else None
+            if m is None:
+                misses += 1
+                time.sleep(0.01)
+                continue
+            means.append(m)
+            tail = means[-GAIN_PRIME_SETTLE_FRAMES:]
+            _log.debug("gain priming frame %d: mean %.1f DN", len(means), m)
+            if (len(means) >= GAIN_PRIME_MIN_FRAMES
+                    and max(tail) - min(tail) <= GAIN_PRIME_SETTLE_REL * max(float(np.mean(tail)), 1.0)):
+                return f"automatic exposure settled in {len(means)} frames at {np.mean(tail):.0f} DN"
+        if not means:
+            return "not primed: no frames during automatic exposure"
+        return f"automatic exposure NOT settled after {len(means)} frames (last {means[-1]:.0f} DN); locked anyway"
+
+    def _apply_controls(self, cap=None, want: tuple[int | None, bool] | None = None, prime: bool = False) -> dict:
         if want is None:
             return {}
         exposure, sharpness_off = want
@@ -351,6 +430,11 @@ class CameraSource(FrameSource):
             vals = {}
             ctrls = self.controls.list()
             if ctrls:
+                primed = None
+                auto_modes = ctrls.get("auto_exposure", {})
+                if (prime and exposure is not None and cap is not None
+                        and auto_modes.get("min", 0) <= GAIN_PRIME_AUTO_MODE <= auto_modes.get("max", -1)):
+                    primed = self._prime_gain(cap)
                 if "auto_exposure" in ctrls:
                     vals["auto_exposure"] = 3 if exposure is None else 1
                 if exposure is not None and "exposure_time_absolute" in ctrls:
@@ -365,7 +449,10 @@ class CameraSource(FrameSource):
                               "white_balance_temperature_auto", "gain_automatic", "autogain"):
                         if k in ctrls:
                             vals[k] = 0
-                return self.controls.set(**vals)
+                got = self.controls.set(**vals)
+                if primed is not None:
+                    got["gain_primed"] = primed
+                return got
         # Cross-platform OpenCV property fallback (Windows DirectShow/MSMF, macOS AVFoundation, Linux loopback)
         if cap is not None:
             got = {}
@@ -417,6 +504,7 @@ class CameraSource(FrameSource):
             cap = self.open()
         except RuntimeError as e:
             self.error = str(e)
+            _log.error("camera %s: %s", self.info.name, e)
             return
         cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)  # ask for MJPEG bytes; decode here
         self.recording = False
@@ -428,21 +516,25 @@ class CameraSource(FrameSource):
             if not ok or raw is None:
                 if time.perf_counter() - last_ok > 3.0:  # stalled or unplugged: say so and try to reopen
                     self.error = "no frames from the camera for 3 s; reconnecting (check the USB cable)"
+                    _log.warning("camera %s: %s", self.info.name, self.error)
                     cap.release()
                     time.sleep(1.0)
                     try:
                         cap = self.open()
                         cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
                         n_total = 0  # re-apply exposure and sharpness on the reopened device
-                    except RuntimeError:
-                        pass
+                    except RuntimeError as e:
+                        _log.warning("camera %s: reopening failed: %s", self.info.name, e)
                     last_ok = time.perf_counter()
                 time.sleep(0.01)
                 continue
             last_ok = time.perf_counter()
             self.error = None
             if self._apply_pending or n_total == 0:
-                self._apply_now(cap)
+                got = self._apply_now(cap, prime=n_total == 0)  # a new stream: gain from the camera's own AE (GAIN_PRIME_*)
+                if "gain_primed" in got:  # this frame predates the priming: its brightness is not the locked one
+                    n_total += 1
+                    continue
             n_total += 1
             if raw.ndim == 3:
                 frame = raw
@@ -451,6 +543,7 @@ class CameraSource(FrameSource):
                 frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
                 if frame is None:
                     self.warnings.append("a camera frame did not decode")
+                    _log.warning("camera %s: frame %d did not decode (%d bytes)", self.info.name, n_total, raw.size)
                     del self.warnings[:-20]
                     continue
                 self.readback["delivery"] = "MJPEG bytes"

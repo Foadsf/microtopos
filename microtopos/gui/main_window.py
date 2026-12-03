@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import html
+import logging
 import math
 import os
 import time
@@ -104,6 +106,8 @@ from .widgets import (
     stretch_levels,
 )
 
+_log = logging.getLogger(__name__)
+
 DEFAULT_LEFT_DOCK_WIDTH = 352  # docks can still grow to fit their controls or a saved layout
 DEFAULT_RIGHT_DOCK_WIDTH = 308
 
@@ -160,13 +164,18 @@ class Job(QThread):
         self.label = label
 
     def run(self):
+        t0 = time.perf_counter()
+        _log.info("job %r started", self.label)
         try:
             res = self.fn(*self.args, progress=lambda f, m: self.progress.emit(f, m),
                           cancelled=lambda: self.cancel, **self.kw)
+            _log.info("job %r done in %.1f s", self.label, time.perf_counter() - t0)
             self.done.emit(res)
         except zstack.Cancelled:
+            _log.info("job %r cancelled after %.1f s", self.label, time.perf_counter() - t0)
             self.failed.emit("Cancelled.")
         except Exception as e:  # surfaced to the user, never silently dropped  # noqa: BLE001
+            _log.exception("job %r failed after %.1f s", self.label, time.perf_counter() - t0)
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
@@ -175,6 +184,7 @@ BRACKET_SETTLE_FRAMES = 5   # settled: the last 5 frame means lie within 1 % of 
 BRACKET_SETTLE_REL = 0.01
 BRACKET_SETTLE_MIN = 6      # ... after at least 6 frames (the MikrOkular overshoots for ~10 frames after a change)
 BRACKET_SETTLE_MAX = 60     # ... or after 60 frames at most
+AE_PRIME_TIMEOUT_S = 10.0  # Set once waits this long for the camera's gain priming (camera.GAIN_PRIME_MAX_FRAMES: 4 s)
 RESPONSE_EXPOSURES, RESPONSE_FRAMES = 8, 3
 HDR_EXPOSURES, HDR_FRAMES = 5, 2
 
@@ -342,6 +352,8 @@ class MainWindow(QMainWindow):
                  *, data_dir: Path | None = None):
         super().__init__()
         opencv_threads()
+        self.recent_messages = collections.deque(maxlen=30)  # what notify() told the user, newest last (control socket)
+        self.control = None  # gui.control.ControlServer when the app started one
         self.settings = app_settings()
         self.dark = self.settings.value("dark", False, type=bool)
         self.t = DARK if self.dark else LIGHT
@@ -536,6 +548,7 @@ class MainWindow(QMainWindow):
         self.height_controls.setLayout(self._height_bar())
         self.tabs.addTab(self._wrap(self.height_controls, self.p_height, self.prof_plot, self.prof_label), "Height")
         self.tabs.currentChanged.connect(lambda i: self.btn_view_height.setVisible(i != 3))
+        self.tabs.currentChanged.connect(lambda i: _log.info("tab %s shown", self.tabs.tabText(i)))
         self.tab3d = QWidget()
         self._build_3d()
         self.tabs.addTab(self.tab3d, "3D")
@@ -579,6 +592,7 @@ class MainWindow(QMainWindow):
     def _btn(self, text, fn, tip="", primary=False) -> QPushButton:
         b = QPushButton(text)
         b.setFocusPolicy(Qt.TabFocus)  # a mouse click does not take focus, so Space never re-triggers it
+        b.clicked.connect(lambda *_a, b=b: _log.info("button %r pressed", b.text()))  # before the action runs
         b.clicked.connect(fn)
         if tip:
             b.setToolTip(tip)
@@ -701,8 +715,14 @@ class MainWindow(QMainWindow):
                                           "Pin the current live view as a mosaic inset: a second objective "
                                           "mapping the same area at higher magnification")
         settings.addWidget(self.btn_mosaic_inset)
+        # Reset mosaic clears everything unless asked: with this ticked by default (a412766), the overview insets every
+        # objective change adds piled up and survived every reset, so Reset looked broken (1 keyframe, a 3.6 mm canvas
+        # of old views, 2026-12-03). Objective changes keep insets regardless (_on_objective).
         self.chk_keep_insets = QCheckBox("Keep insets on reset")
-        self.chk_keep_insets.setChecked(True)
+        self.chk_keep_insets.setToolTip("Reset mosaic keeps the insets (pinned views and the overviews of earlier "
+                                        "objectives), placed around the current view")
+        self.chk_keep_insets.setChecked(self.settings.value("mosaic/keep_insets_on_reset", False, type=bool))
+        self.chk_keep_insets.toggled.connect(lambda on: self.settings.setValue("mosaic/keep_insets_on_reset", on))
         settings.addWidget(self.chk_keep_insets)
         settings.addWidget(self._btn("Export height mosaic…", self._export_height_mosaic,
                                      "Save the stitched height mosaic as a Gwyddion .gsf file"))
@@ -996,8 +1016,9 @@ class MainWindow(QMainWindow):
         self._exp_timer.timeout.connect(self._apply_exposure)
         self.sl_exp.valueChanged.connect(lambda v: (self.lbl_exp.setText(f"{v / 10:.1f} ms"), self._exp_timer.start()))
         self.btn_autoexp_once = self._btn("Set once", self._auto_exposure_once,
-                                          "Adjust the manual exposure once so the brightest areas are just below "
-                                          "saturation, then keep it locked")
+                                          "Let the camera's automatic exposure choose its gain for this scene, then "
+                                          "adjust the manual exposure once so the brightest areas are just below "
+                                          "saturation, and keep it locked")
         self.lbl_exp.setText(f"{self.sl_exp.value() / 10:.1f} ms")
         self.chk_linear = QCheckBox("Linearise gamma (radiometric luminance)")
         self.chk_linear.setToolTip("Off: Rec.601 luma of the camera's gamma-encoded output. On: linear luminance, "
@@ -1649,7 +1670,7 @@ class MainWindow(QMainWindow):
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
             a.setShortcutContext(Qt.WindowShortcut)
-            a.triggered.connect(lambda: None if self._typing() else fn())
+            a.triggered.connect(lambda: None if self._typing() else (_log.info("key %s", key), fn()))
             self.addAction(a)
 
         for i in range(objlib.KEYED):  # keys follow the objective list, whatever it holds
@@ -1672,6 +1693,10 @@ class MainWindow(QMainWindow):
         return isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QPlainTextEdit))
 
     def notify(self, text: str, kind: str = "info"):
+        """Show a message to the user, and log it: what the user was told is in the log file (microtopos.logs)."""
+        _log.log(logging.WARNING if kind in ("warning", "error", "danger") else logging.INFO, "told the user (%s): %s",
+                 kind, text)
+        self.recent_messages.append(f"{time.strftime('%H:%M:%S')} {kind}: {text}")
         self.toast.show_message(text, kind)
 
     # ================================================================== sources & controls
@@ -1700,6 +1725,7 @@ class MainWindow(QMainWindow):
             self._on_source(self.cmb_source.currentIndex())
 
     def _on_source(self, idx: int):
+        _log.info("source selected: %s", self.cmb_source.itemText(idx))
         self._ae_active = False
         self._cancel_rotation_measure()
         info = self.cmb_source.itemData(idx)
@@ -1818,6 +1844,11 @@ class MainWindow(QMainWindow):
         self._ae_steps = 0
         self._ae_stalls = 0
         self._ae_seq = self.engine.snapshot().seq
+        # first let the camera's own automatic exposure pick its hidden gain for this scene (CameraSource.
+        # request_gain_prime): with a gain left low by an earlier scene no manual exposure brightens the image
+        seq = self.source.applied_seq
+        self._ae_prime_seq = seq if self.source.request_gain_prime() else None
+        self._ae_prime_t0 = time.time()
         self.btn_autoexp_once.setEnabled(False)
         QTimer.singleShot(600, self, self._auto_exposure_step)
 
@@ -1827,6 +1858,16 @@ class MainWindow(QMainWindow):
                 or self.engine.source_generation != getattr(self, "_ae_gen", -1)):
             self._ae_active = False
             self.btn_autoexp_once.setEnabled(isinstance(self.source, CameraSource))
+            return
+        if getattr(self, "_ae_prime_seq", None) is not None:
+            if self.source.applied_seq == self._ae_prime_seq:  # the capture thread is still priming the gain
+                if time.time() - self._ae_prime_t0 < AE_PRIME_TIMEOUT_S:
+                    QTimer.singleShot(300, self, self._auto_exposure_step)
+                    return
+                self.notify("One-shot exposure: the camera did not finish its automatic exposure.", "warning")
+            self._ae_prime_seq = None
+            self._ae_seq = self.engine.snapshot().seq  # judge only frames taken after the priming
+            QTimer.singleShot(300, self, self._auto_exposure_step)
             return
         s = self.engine.snapshot()
         if s.preview is None or s.seq == self._ae_seq or s.source_generation != self._ae_gen:
@@ -2132,11 +2173,12 @@ class MainWindow(QMainWindow):
         if obj is None:  # the combo is being refilled
             return
         self.obj = obj
+        _log.info("objective selected: %s", name)
         self.settings.setValue("objective", name)
-        # a mosaic made with another objective restarts (keeping insets as the checkbox says, plus the old mosaic as
-        # an overview inset); one made with this objective (an opened session) is kept and tracked into again
-        restarted = self.engine.set_objective(self.obj, restart_mosaic=True,
-                                              keep_insets=self.chk_keep_insets.isChecked())
+        # a mosaic made with another objective restarts, keeping its insets plus the old mosaic as an overview inset
+        # (mapping one area with several objectives is what insets are for; "Keep insets on reset" is only about
+        # Reset mosaic); one made with this objective (an opened session) is kept and tracked into again
+        restarted = self.engine.set_objective(self.obj, restart_mosaic=True, keep_insets=True)
         if self.sim_source is not None:
             self.sim_source.set_objective(self.obj)
         self.sp_ls.blockSignals(True)
@@ -2222,8 +2264,12 @@ class MainWindow(QMainWindow):
 
     def _reset_mosaic(self):
         self._cancel_rotation_measure()
-        self.engine.reset_mosaic(keep_insets=self.chk_keep_insets.isChecked())
-        self.notify("Mosaic cleared.")
+        keep = self.chk_keep_insets.isChecked()
+        before = (len(self.engine.mosaic.keyframes), len(self.engine.mosaic.insets))
+        self.engine.reset_mosaic(keep_insets=keep)
+        n = len(self.engine.mosaic.insets)
+        _log.info("mosaic reset: %d keyframes and %d insets before, %d insets kept", *before, n)
+        self.notify("Mosaic cleared." + (f" {n} inset(s) kept ('Keep insets on reset' is ticked)." if n else ""))
 
     # ================================================================== calibration actions
     def _reject_simulator_cal(self) -> bool:
@@ -2355,19 +2401,28 @@ class MainWindow(QMainWindow):
         f.addRow(bb)
         if dlg.exec() != QDialog.Accepted:
             return
-        new_sign = DIRECTIONS[direction.currentText()]
+        self._apply_result_z(r, travel.value(), direction.currentText(), keep.isChecked())
+
+    def _apply_result_z(self, r: dict, travel_um: float, direction: str, keep: bool) -> None:
+        """Rescale result `r` to `travel_um` of knob travel (0: relative, frames) moving the focal plane `direction`
+        (a DIRECTIONS key), and with `keep` store µm per frame for later sweeps: what Set Z… does after its dialog
+        (also reached from the control socket, gui/control.py)."""
+        span = max(1.0, abs(r["z_last"] - r["z_first"]) / (r.get("z_um_per_frame_used") or 1.0))
+        _log.info("Set Z on %s: travel %g µm over %.0f frames, direction %s, keep %s", r.get("label"), travel_um,
+                  span, direction, keep)
+        new_sign = DIRECTIONS[direction]
         old_sign = r.get("z_sign") or 1
         old_scale = r.get("z_um_per_frame_used") or 1.0  # current µm (or frames) per source frame
-        if travel.value() > 0:
-            new_scale, unit, stat = travel.value() / span, units.UM, CalStatus.CALIBRATED.value
+        if travel_um > 0:
+            new_scale, unit, stat = travel_um / span, units.UM, CalStatus.CALIBRATED.value
         else:
             new_scale, unit, stat = 1.0, units.FRAMES, CalStatus.NOMINAL.value
         factor = (new_scale / old_scale) * ((new_sign or 1) / old_sign)
         meta = {"z_status": stat, "z_sign": new_sign, "z_orientation": "stated" if new_sign else "unknown",
                 "z_um_per_frame_used": new_scale if unit == units.UM else None,
-                "z_source": (f"knob travel {travel.value():g} µm over {span:.0f} frames (this sweep, even speed "
+                "z_source": (f"knob travel {travel_um:g} µm over {span:.0f} frames (this sweep, even speed "
                              f"assumed)" if unit == units.UM else "relative focus progression")}
-        if keep.isChecked() and unit == units.UM:
+        if keep and unit == units.UM:
             c = self.store.get(r["objective"])  # the result's objective, whatever is selected now
             c.z_um_per_frame = new_scale
             c.z_source = meta["z_source"].replace("this sweep", "from one sweep; an estimate for others")
@@ -2508,7 +2563,7 @@ class MainWindow(QMainWindow):
             return f" · display stretched {self._stretch[0]:.0f}–{self._stretch[1]:.0f} DN"
         p99 = frame_percentile(preview, 99)
         if p99 < DARK_P99_DN:
-            return f" · very dark image (99 % of pixels ≤ {p99:.0f} DN): check the lamp, or tick Stretch brightness"
+            return f" · very dark image (99 % of pixels ≤ {p99:.0f} DN): press Set once (the camera re-chooses its gain), check the light, or tick Stretch brightness"
         return ""
 
     def _tick(self):
@@ -3509,12 +3564,14 @@ class MainWindow(QMainWindow):
         box.setTextFormat(Qt.RichText)
         return box.exec() == QMessageBox.Save
 
-    def _export(self, fmt, title, name, filt, what, invalid):
-        if not (self._need_result() and (p := self._save_path(title, name, filt))):
-            return
+    def _export(self, fmt, title, name, filt, what, invalid, path: str | None = None) -> list | None:
+        """Export the selected result. With `path` (the control socket) there is no file dialog and no confirmation:
+        the caller named the file. Returns the paths written, None when nothing was."""
+        if not (self._need_result() and (p := path or self._save_path(title, name, filt))):
+            return None
         r = self.result
-        if not self._confirm_export(p, what, units.label(r["z_unit"]), invalid):
-            return
+        if path is None and not self._confirm_export(p, what, units.label(r["z_unit"]), invalid):
+            return None
         prov = {k: r.get(k) for k in ("label", "result_id", "objective", "z_status", "z_orientation",
                                       "lateral_status", "form_name", "lambda_s_um", "lambda_c_um", "timestamp")}
         prov["software"] = f"MicroTopos {__version__}"
@@ -3522,8 +3579,10 @@ class MainWindow(QMainWindow):
             paths = export.export_height(p, fmt, r["sl_surface"], r["um_per_px"], r["z_unit"], prov,
                                          f"MicroTopos {r['objective']} {r.get('z_status')}")
             self.notify(f"Saved {paths[0]} (+ mask and provenance)", "success")
+            return paths
         except OSError as e:
             self.notify(f"Export failed, nothing written: {e}", "danger")
+            return None
 
     def _export_still(self):
         sr = self.sr_result
@@ -4029,6 +4088,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         self._closing = True
+        if self.control is not None:
+            self.control.stop()
         self._brk = None
         self._ca_req = None
         self._ae_active = False

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import logging
 import math
 from dataclasses import dataclass, field, replace
 
@@ -35,6 +36,8 @@ from .registration import (
     surface_peak,
     within_envelope,
 )
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -443,6 +446,7 @@ class Mosaic:
         rot = self.angle_deg + self._last_rot if self.track_rotation else 0.0
         old_xy = (self.x, self.y)
         pm = None
+        _log.debug("track: vs keyframe %d shift (%.1f, %.1f) px ncc %.3f", self.ref, dx, dy, q)
         if self._accept(dx, dy, q, (kf.x, kf.y), h, w):
             self.x, self.y = kf.x - dx, kf.y - dy  # anchored to the reference keyframe
             rel = (-dx, -dy)
@@ -451,6 +455,9 @@ class Mosaic:
             self.x, self.y = self.prev_xy[0] - pm[0], self.prev_xy[1] - pm[1]  # frame-to-frame dead reckoning
             rel, q, rot = None, pm[2], self._last_rot
         else:
+            if not self.lost:
+                _log.info("tracking lost at (%.1f, %.1f): keyframe %d ncc %.3f, previous frame %s", self.x, self.y,
+                          self.ref, q, "none" if pm is None else f"shift ({pm[0]:.1f}, {pm[1]:.1f}) ncc {pm[2]:.3f}")
             self.lost = True
             self.lost_frames += 1
             # the last frame with a KNOWN position (motion-blurred like the current one) is the best reference
@@ -460,6 +467,8 @@ class Mosaic:
                 if self.track_rotation:
                     gdx, gdy = self._to_mosaic(gdx, gdy, gang)  # the last good frame is raw, at angle gang
                 if gq >= self.WEAK_NCC and math.hypot(gdx, gdy) < 0.5 * min(h, w):
+                    _log.info("tracking recovered from the last good frame after %d lost frame(s): ncc %.3f",
+                              self.lost_frames, gq)
                     self.x, self.y = gxy[0] - gdx, gxy[1] - gdy
                     if self.track_rotation:
                         self.angle_deg = gang + self._last_rot
@@ -469,9 +478,11 @@ class Mosaic:
                     self.last_good = (f, fb, (self.x, self.y), self.angle_deg)
                     return False, gq
             if self.lost_frames % 3 == 0 and self._relocalize(f, fb, win):
+                _log.info("relocalised at (%.1f, %.1f) after %d lost frame(s)", self.x, self.y, self.lost_frames)
                 self.prev_frame, self.prev_bp, self.prev_xy = f, fb, (self.x, self.y)
                 self.last_good = (f, fb, (self.x, self.y), self.angle_deg)
             elif self.lost_frames >= self.NEW_AREA_AFTER and self._steady_view(f, fb, win, b):
+                _log.info("new area started after %d lost frame(s)", self.lost_frames)
                 self._new_area(f, fb, b, rgb_u8)
                 return True, q
             # the position of a lost frame is unknown: it must not seed dead reckoning, only the steady-view test
@@ -498,6 +509,8 @@ class Mosaic:
             rel_xy = rel if rel is not None else (self.x - kf.x, self.y - kf.y)
             self._add_keyframe(f, fb, b, self.x, self.y, self.ref, rel_xy,
                                weight=1.0 if rel is not None else 0.3, rgb=rgb_u8)
+            _log.info("keyframe %d added at (%.1f, %.1f), %s keyframe %d, ncc %.3f", len(self.keyframes) - 1,
+                      self.x, self.y, "matched to" if rel is not None else "dead-reckoned from", self.ref, q)
             self.ref = len(self.keyframes) - 1
             self._loop_closure(win)
             return True, q

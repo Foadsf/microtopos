@@ -213,6 +213,30 @@ class SpecimenSimulator:
         return z.astype(np.float64)
 
 
+    def stepped_trajectory(self, step_um: float | None = None, pause: tuple[int, int] = (4, 10),
+                           turn: tuple[int, int] = (1, 3), down: bool = False) -> tuple[np.ndarray, np.ndarray, float]:
+        """A stepped hand sweep (zstack.reconstruct_stepped): turn by `step_um` (default DOF / 3) over `turn` frames,
+        hold still for `pause` frames, repeat over the visible relief +/- 3 DOF. Returns z per frame, the index of the
+        pause each frame belongs to (-1 while turning) and the step."""
+        r = self.rng
+        _, hz = self.truth_patch()
+        dof = self.objective.dof_um
+        step = float(step_um or dof / 3)
+        z0, z1 = float(hz.min()) - 3 * dof, float(hz.max()) + 3 * dof
+        k_max = int(np.ceil((z1 - z0) / step))
+        sgn = -1.0 if down else 1.0
+        start = z1 if down else z0
+        zs, pid = [], []
+        for k in range(k_max + 1):
+            if k:
+                m = int(r.integers(turn[0], turn[1] + 1))
+                zs += [start + sgn * (k - 1 + (j + 1) / (m + 1)) * step for j in range(m)]
+                pid += [-1] * m
+            p = int(r.integers(pause[0], pause[1] + 1))
+            zs += [start + sgn * k * step] * p
+            pid += [k] * p
+        return np.asarray(zs, np.float64), np.asarray(pid), step
+
 def _variable_blur(img: np.ndarray, sigma: np.ndarray) -> np.ndarray:
     """Spatially varying Gaussian blur by interpolating a bank of uniformly blurred images."""
     s_lo, s_hi = float(np.min(sigma)), float(np.max(sigma))

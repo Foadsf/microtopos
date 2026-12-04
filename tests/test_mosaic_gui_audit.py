@@ -140,14 +140,40 @@ def test_an_inset_is_drawn_in_the_mosaic_tab(window, qapp):
 def test_an_objective_change_keeps_the_insets_and_the_overview(window, qapp):
     """The objective handler called engine.set_objective (which added the old objective's overview as an inset)
     and then engine.reset_mosaic() without keep_insets, which deleted it and every other inset whatever 'Keep insets
-    on reset' said. With the box ticked the user's inset and the overview of the old mosaic must survive."""
+    on reset' said. Whatever the box says, the user's inset and the overview of the old mosaic must survive."""
     w = window
     _wait_mapping(qapp, w)
     w._mosaic_add_inset()
     old, gen = w.obj, w.engine.mosaic_generation
-    assert w.chk_keep_insets.isChecked() and w.engine.keep_overview_insets
+    w.chk_keep_insets.setChecked(False)  # about Reset mosaic only: an objective change keeps the insets regardless
+    assert w.engine.keep_overview_insets
     other = next(n for n in (w.cmb_obj.itemText(i) for i in range(w.cmb_obj.count()))
                  if w.objset.get(n).magnification != old.magnification)
     w.cmb_obj.setCurrentText(other)
     assert w.engine.mosaic_generation > gen and w.engine.mosaic.objective == other  # restarted for it
     assert sorted(it.objective for it in w.engine.mosaic.insets) == [old.name, old.name]  # the inset + the overview
+
+
+def test_reset_mosaic_clears_the_insets_unless_asked(window, qapp):
+    """Reset mosaic kept every inset by default ('Keep insets on reset' was ticked from the start), and each objective
+    change adds the old mosaic as an overview inset, so on the MikrOkular after 10x -> 4x a reset left 1 keyframe on a
+    3.6 mm canvas of old views (2026-12-03). By default a reset now clears everything; ticked, it keeps the insets."""
+    w = window
+    _wait_mapping(qapp, w)
+    assert not w.chk_keep_insets.isChecked()
+    w._mosaic_add_inset()
+    other = next(n for n in (w.cmb_obj.itemText(i) for i in range(w.cmb_obj.count()))
+                 if w.objset.get(n).magnification != w.obj.magnification)
+    w.cmb_obj.setCurrentText(other)
+    assert len(w.engine.mosaic.insets) == 2  # the pinned view and the overview survive the objective change
+    notes = []
+    w.notify = lambda text, *a, **k: notes.append(text)
+    w._reset_mosaic()
+    assert w.engine.mosaic.insets == [] and w.engine.mosaic.keyframes == [] and notes[-1] == "Mosaic cleared."
+
+    _wait_mapping(qapp, w)
+    w._mosaic_add_inset()
+    w.chk_keep_insets.setChecked(True)
+    w._reset_mosaic()
+    assert len(w.engine.mosaic.insets) == 1 and "1 inset(s) kept" in notes[-1]
+    w.chk_keep_insets.setChecked(False)

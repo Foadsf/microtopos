@@ -1,0 +1,119 @@
+"""The control socket (gui/control.py + microtopos-ctl): a script drives a real window through a real local socket."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+import pyqtgraph as pg
+import pytest
+from PySide6.QtCore import QStandardPaths
+from PySide6.QtWidgets import QApplication
+
+from microtopos import ctl
+from microtopos.gui.control import ControlServer
+from microtopos.gui.main_window import MainWindow
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    QStandardPaths.setTestModeEnabled(True)
+    app = QApplication.instance() or QApplication([])
+    pg.setConfigOptions(imageAxisOrder="row-major")
+    yield app
+
+
+@pytest.fixture
+def window(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "run"))
+    w = MainWindow(simulator_only=True)
+    w.control = ControlServer(w)
+    assert w.control.start()
+    w.show()
+    for _ in range(20):
+        qapp.processEvents()
+    yield w
+    w.close()
+    qapp.processEvents()
+
+
+def _ask(qapp, req: dict, timeout=20.0) -> dict:
+    """Send `req` from another thread (as microtopos-ctl would, from another process) while the GUI loop runs."""
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", ctl.request(req, timeout=timeout)))
+    t.start()
+    t0 = time.time()
+    while t.is_alive() and time.time() - t0 < timeout:
+        qapp.processEvents()
+        time.sleep(0.005)
+    t.join(1)
+    assert "r" in out, "no reply"
+    return out["r"]
+
+
+def test_status_and_refusals_over_the_socket(window, qapp):
+    pointer = ctl.runtime_dir() / "control-latest"
+    assert pointer.read_text().strip() == window.control.name and window.control.server.isListening()
+    assert os.name == "nt" or os.path.exists(window.control.name)  # a socket file on POSIX, a named pipe on Windows
+    r = _ask(qapp, {"cmd": "status"})
+    assert r["ok"] and r["result"]["objective"] == window.obj.name and r["result"]["tab"] == "Live"
+    assert r["result"]["recording"] is False and "keyframes" in r["result"]["mosaic"]
+    bad = _ask(qapp, {"cmd": "format-disk"})
+    assert not bad["ok"] and "unknown command 'format-disk'" in bad["error"] and "status" in bad["error"]
+    assert not _ask(qapp, {"cmd": "press", "text": "No such button"})["ok"]
+    assert not _ask(qapp, {"cmd": "record", "on": True})["ok"]  # the simulator has no raw stream to record
+
+
+def test_objective_and_tab_commit_where_accessibility_could_not(window, qapp):
+    """Over AT-SPI a QComboBox choice is selected but never committed (measured 2026-11-14); here it is."""
+    other = next(window.cmb_obj.itemText(i) for i in range(window.cmb_obj.count())
+                 if window.cmb_obj.itemText(i) != window.obj.name)
+    r = _ask(qapp, {"cmd": "objective", "name": other})
+    assert r["ok"] and window.obj.name == other and window.engine.objective.name == other
+    r = _ask(qapp, {"cmd": "tab", "name": "Mosaic"})
+    assert r["ok"] and window.tabs.tabText(window.tabs.currentIndex()) == "Mosaic"
+    assert not _ask(qapp, {"cmd": "tab", "name": "Nowhere"})["ok"]
+
+
+def test_press_reaches_a_button_on_a_hidden_tab_and_messages_are_reported(window, qapp):
+    """Reset mosaic sits on the Mosaic tab; the Live tab is shown. The press acts, and status repeats what the user
+    was told."""
+    assert window.tabs.tabText(window.tabs.currentIndex()) == "Live"
+    gen = window.engine.mosaic_generation
+    r = _ask(qapp, {"cmd": "press", "text": "Reset mosaic"})
+    assert r["ok"] and window.engine.mosaic_generation == gen + 1  # restarted (the live simulator refills it)
+    st = _ask(qapp, {"cmd": "status"})["result"]
+    assert st["recent_messages"][-1].endswith("info: Mosaic cleared.")
+
+
+def test_screenshot_renders_the_window(window, qapp, tmp_path):
+    p = tmp_path / "w.png"
+    r = _ask(qapp, {"cmd": "screenshot", "path": str(p)})
+    assert r["ok"] and p.stat().st_size > 1000 and p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_stepped_settings_over_the_socket(window, qapp):
+    """Stepped sweeps, divisions and a typed knob scale are set and read back; a typed scale is an ESTIMATE."""
+    r = _ask(qapp, {"cmd": "stepped", "on": True, "divisions": 3, "knob_um": 9.5})
+    assert r["ok"], r
+    res = r["result"]
+    assert res["stepped"] and res["divisions"] == 3 and res["knob_um_per_div"] == 9.5
+    assert res["knob_status"] == "ESTIMATED" and window.chk_stepped.isChecked()
+    assert "Step 28.5 µm" in res["knob_label"]
+    assert not _ask(qapp, {"cmd": "stepped", "divisions": 0})["ok"]
+    assert not _ask(qapp, {"cmd": "calibrate-knob", "reference_um": 100})["ok"]  # no stepped result selected
+
+
+def test_status_reports_the_selected_results_warnings_and_z_scale(window, qapp):
+    """What the Report tab lists, and how z was scaled (stepped: the pauses found), without a screenshot."""
+    window.result = {"label": "#7", "warnings": ["Stepped sweep: 9 pauses found in 60 frames, taken as 7.67 µm apart"],
+                     "z_mode": "stepped", "z_status": "CALIBRATED", "z_step_um": 7.67, "frames_in": 60,
+                     "stepped_pauses": [[6 * k, 6 * k + 4] for k in range(9)]}
+    r = _ask(qapp, {"cmd": "status"})["result"]
+    assert r["result_warnings"] == window.result["warnings"]
+    assert r["result_z"] == {"z_mode": "stepped", "z_status": "CALIBRATED", "z_step_um": 7.67, "frames_in": 60,
+                             "pauses": 9}

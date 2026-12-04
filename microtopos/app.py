@@ -12,18 +12,28 @@ _QT_NOISE = ("propagateSizeHints", "QXcbConnection", "Wayland does not support",
 
 
 def _quiet_qt(verbose: bool):
+    """Route Qt's own messages into the log ("microtopos.qt"); the harmless noise (_QT_NOISE) and Qt debug output
+    at DEBUG. Without -v, real Qt warnings still reach the console as before."""
+    import logging
+
     from PySide6.QtCore import QtMsgType, qInstallMessageHandler
 
+    log = logging.getLogger("microtopos.qt")
+    levels = {QtMsgType.QtDebugMsg: logging.DEBUG, QtMsgType.QtInfoMsg: logging.INFO,
+              QtMsgType.QtWarningMsg: logging.WARNING, QtMsgType.QtCriticalMsg: logging.ERROR,
+              QtMsgType.QtFatalMsg: logging.CRITICAL}
+
     def handler(kind, _ctx, msg):
-        if not verbose and (kind == QtMsgType.QtDebugMsg or any(n in msg for n in _QT_NOISE)):
-            return
-        sys.stderr.write(msg + "\n")
+        noise = kind == QtMsgType.QtDebugMsg or any(n in msg for n in _QT_NOISE)
+        log.log(logging.DEBUG if noise else levels.get(kind, logging.WARNING), "%s", msg)
+        if not verbose and not noise:
+            sys.stderr.write(msg + "\n")
 
     qInstallMessageHandler(handler)
 
 
 def main():
-    from . import safe_console
+    from . import logs, safe_console
 
     safe_console()
     ap = argparse.ArgumentParser(description="MicroTopos: live stitching, shape from focus and surface metrology")
@@ -35,7 +45,10 @@ def main():
                     help="reconstruct every sweep of a recording offline (RECORDING OUTDIR [options]) and exit")
     ap.add_argument("--bench", nargs=argparse.REMAINDER, metavar="ARGS",
                     help="benchmark the CPU and OpenCL focus measure on this computer and exit")
-    ap.add_argument("-v", "--verbose", action="store_true", help="print the live event log to the console")
+    ap.add_argument("-v", "--verbose", action="store_true", help="also print the log (INFO) to the console")
+    logs.add_cli_options(ap)
+    ap.add_argument("--no-control", action="store_true",
+                    help="do not open the control socket (microtopos-ctl drives the window through it)")
     ap.add_argument("--version", action="version", version=f"MicroTopos {__version__}")
     args = ap.parse_args()
     if args.selftest is not None:
@@ -51,6 +64,7 @@ def main():
 
         bench_main(args.bench)
         sys.exit(0)
+    logs.setup_from_args(args, "microtopos")
     import pyqtgraph as pg
     from PySide6.QtWidgets import QApplication
 
@@ -62,6 +76,11 @@ def main():
     from .gui.main_window import MainWindow
 
     w = MainWindow(simulator_only=args.simulator or bool(args.replay), replay=args.replay, verbose=args.verbose)
+    if not args.no_control:
+        from .gui.control import ControlServer
+
+        w.control = ControlServer(w)
+        w.control.start()
     w.show()
     sys.exit(app.exec())
 

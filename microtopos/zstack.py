@@ -490,6 +490,57 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     }
 
 
+
+STEPPED_MIN_PAUSES = 7  # the depth fit needs this many z positions (reconstruct's own floor)
+
+
+def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
+                        z_sign: int | None = None, settings: ZSettings | None = None, progress=None, cancelled=None,
+                        color_frames: list[np.ndarray] | None = None, min_still: int = sff.PLATEAU_MIN_STILL,
+                        step_source: str = "") -> dict:
+    """A stepped hand sweep: the user turns the fine focus by the same number of scale divisions, lets go, waits, and
+    turns again. Each pause (sff.find_plateaus) is one z position, `step_um` apart (the knob's µm per division times
+    the divisions per step), so the heights do not depend on how fast or evenly the knob was turned.
+
+    The frames of a pause, except its first (it may still carry the end of the movement), are averaged into one frame
+    and reconstructed with z labels k * step_um * sign. Pauses missed while the view is far out of focus shift every
+    later z by one step, which moves the whole relief but does not change it; a turn that is not the stated size
+    changes the scale of everything above it, and nothing in the images can tell. z_sign: +1 the focal plane moved up
+    (toward the objective), -1 down, None unknown (the relief may be inverted; the result says so).
+    """
+    if not (step_um > 0 and math.isfinite(step_um)):
+        raise ValueError("the step must be a positive number of µm")
+    if z_sign not in (None, 1, -1):
+        raise ValueError("z_sign must be +1, -1 or None")
+    if progress:
+        progress(0.01, "Finding the pauses of the stepped sweep...")
+    pl = sff.find_plateaus(frames, min_still)
+    if len(pl.runs) < STEPPED_MIN_PAUSES:
+        raise ValueError(f"Found {len(pl.runs)} pauses in {len(frames)} frames; a stepped sweep needs at least "
+                         f"{STEPPED_MIN_PAUSES}. Turn the knob by the step, let go for about a second "
+                         f"(at least {min_still} frames), and repeat through focus.")
+
+    def mean_of(seq, a, b):
+        lo = a + 1 if b - a > 1 else a
+        return np.mean([np.asarray(seq[i], np.float32) for i in range(lo, b)], axis=0, dtype=np.float32)
+
+    avg = [mean_of(frames, a, b) for a, b in pl.runs]
+    avg_c = [mean_of(color_frames, a, b) for a, b in pl.runs] if color_frames is not None else None
+    z = np.arange(len(avg), dtype=np.float64) * step_um * (z_sign or 1)
+    r = reconstruct(avg, z, objective, um_per_px, units.UM, settings=settings, progress=progress,
+                    cancelled=cancelled, color_frames=avg_c)
+    warn = [f"Stepped sweep: {len(pl.runs)} pauses found in {len(frames)} frames, taken as {step_um:g} µm apart"
+            + (f" ({step_source})" if step_source else "") + ". If you turned the knob a different number of times, "
+            "pauses were missed (far out of focus this only shifts the relief) or a turn was not the stated size."]
+    if z_sign is None:
+        warn.append("Sweep direction unknown: the relief may be inverted. State the direction (Z scale step).")
+    used = [pl.runs[i] for i in r["frame_indices"]]
+    return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
+            "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
+            "stepped_pauses": [list(p) for p in pl.runs], "frames_in": len(frames),
+            "frame_indices": [a for a, _ in used]}
+
+
 # every array of heights a result can hold, scaled together by rescale_heights; height_reconstructed (the height before
 # the GUI's height tools) is among them, so "Reset height tools" restores it in the new scale
 HEIGHT_ARRAYS = ("height", "height_raw", "height_reconstructed")

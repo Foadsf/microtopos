@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import html
+import logging
 import math
 import os
 import time
@@ -104,6 +106,8 @@ from .widgets import (
     stretch_levels,
 )
 
+_log = logging.getLogger(__name__)
+
 DEFAULT_LEFT_DOCK_WIDTH = 352  # docks can still grow to fit their controls or a saved layout
 DEFAULT_RIGHT_DOCK_WIDTH = 308
 
@@ -160,13 +164,18 @@ class Job(QThread):
         self.label = label
 
     def run(self):
+        t0 = time.perf_counter()
+        _log.info("job %r started", self.label)
         try:
             res = self.fn(*self.args, progress=lambda f, m: self.progress.emit(f, m),
                           cancelled=lambda: self.cancel, **self.kw)
+            _log.info("job %r done in %.1f s", self.label, time.perf_counter() - t0)
             self.done.emit(res)
         except zstack.Cancelled:
+            _log.info("job %r cancelled after %.1f s", self.label, time.perf_counter() - t0)
             self.failed.emit("Cancelled.")
         except Exception as e:  # surfaced to the user, never silently dropped  # noqa: BLE001
+            _log.exception("job %r failed after %.1f s", self.label, time.perf_counter() - t0)
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
@@ -175,6 +184,7 @@ BRACKET_SETTLE_FRAMES = 5   # settled: the last 5 frame means lie within 1 % of 
 BRACKET_SETTLE_REL = 0.01
 BRACKET_SETTLE_MIN = 6      # ... after at least 6 frames (the MikrOkular overshoots for ~10 frames after a change)
 BRACKET_SETTLE_MAX = 60     # ... or after 60 frames at most
+AE_PRIME_TIMEOUT_S = 10.0  # Set once waits this long for the camera's gain priming (camera.GAIN_PRIME_MAX_FRAMES: 4 s)
 RESPONSE_EXPOSURES, RESPONSE_FRAMES = 8, 3
 HDR_EXPOSURES, HDR_FRAMES = 5, 2
 
@@ -242,6 +252,13 @@ def _reconstruct_job(*args, color_frames=None, lateral_ca=None, **kw):
     if color_frames is not None and lateral_ca is not None:
         color_frames = [lateral_ca.apply(c) for c in color_frames]
     return zstack.reconstruct(*args, color_frames=color_frames, **kw)
+
+
+def _stepped_job(*args, color_frames=None, lateral_ca=None, **kw):
+    """zstack.reconstruct_stepped, with the lateral chromatic aberration removed from the colour frames first."""
+    if color_frames is not None and lateral_ca is not None:
+        color_frames = [lateral_ca.apply(c) for c in color_frames]
+    return zstack.reconstruct_stepped(*args, color_frames=color_frames, **kw)
 
 
 CA_FRAMES = 3
@@ -342,6 +359,8 @@ class MainWindow(QMainWindow):
                  *, data_dir: Path | None = None):
         super().__init__()
         opencv_threads()
+        self.recent_messages = collections.deque(maxlen=30)  # what notify() told the user, newest last (control socket)
+        self.control = None  # gui.control.ControlServer when the app started one
         self.settings = app_settings()
         self.dark = self.settings.value("dark", False, type=bool)
         self.t = DARK if self.dark else LIGHT
@@ -536,6 +555,7 @@ class MainWindow(QMainWindow):
         self.height_controls.setLayout(self._height_bar())
         self.tabs.addTab(self._wrap(self.height_controls, self.p_height, self.prof_plot, self.prof_label), "Height")
         self.tabs.currentChanged.connect(lambda i: self.btn_view_height.setVisible(i != 3))
+        self.tabs.currentChanged.connect(lambda i: _log.info("tab %s shown", self.tabs.tabText(i)))
         self.tab3d = QWidget()
         self._build_3d()
         self.tabs.addTab(self.tab3d, "3D")
@@ -579,6 +599,7 @@ class MainWindow(QMainWindow):
     def _btn(self, text, fn, tip="", primary=False) -> QPushButton:
         b = QPushButton(text)
         b.setFocusPolicy(Qt.TabFocus)  # a mouse click does not take focus, so Space never re-triggers it
+        b.clicked.connect(lambda *_a, b=b: _log.info("button %r pressed", b.text()))  # before the action runs
         b.clicked.connect(fn)
         if tip:
             b.setToolTip(tip)
@@ -701,8 +722,14 @@ class MainWindow(QMainWindow):
                                           "Pin the current live view as a mosaic inset: a second objective "
                                           "mapping the same area at higher magnification")
         settings.addWidget(self.btn_mosaic_inset)
+        # Reset mosaic clears everything unless asked: with this ticked by default (a412766), the overview insets every
+        # objective change adds piled up and survived every reset, so Reset looked broken (1 keyframe, a 3.6 mm canvas
+        # of old views, 2026-12-03). Objective changes keep insets regardless (_on_objective).
         self.chk_keep_insets = QCheckBox("Keep insets on reset")
-        self.chk_keep_insets.setChecked(True)
+        self.chk_keep_insets.setToolTip("Reset mosaic keeps the insets (pinned views and the overviews of earlier "
+                                        "objectives), placed around the current view")
+        self.chk_keep_insets.setChecked(self.settings.value("mosaic/keep_insets_on_reset", False, type=bool))
+        self.chk_keep_insets.toggled.connect(lambda on: self.settings.setValue("mosaic/keep_insets_on_reset", on))
         settings.addWidget(self.chk_keep_insets)
         settings.addWidget(self._btn("Export height mosaic…", self._export_height_mosaic,
                                      "Save the stitched height mosaic as a Gwyddion .gsf file"))
@@ -996,8 +1023,9 @@ class MainWindow(QMainWindow):
         self._exp_timer.timeout.connect(self._apply_exposure)
         self.sl_exp.valueChanged.connect(lambda v: (self.lbl_exp.setText(f"{v / 10:.1f} ms"), self._exp_timer.start()))
         self.btn_autoexp_once = self._btn("Set once", self._auto_exposure_once,
-                                          "Adjust the manual exposure once so the brightest areas are just below "
-                                          "saturation, then keep it locked")
+                                          "Let the camera's automatic exposure choose its gain for this scene, then "
+                                          "adjust the manual exposure once so the brightest areas are just below "
+                                          "saturation, and keep it locked")
         self.lbl_exp.setText(f"{self.sl_exp.value() / 10:.1f} ms")
         self.chk_linear = QCheckBox("Linearise gamma (radiometric luminance)")
         self.chk_linear.setToolTip("Off: Rec.601 luma of the camera's gamma-encoded output. On: linear luminance, "
@@ -1446,12 +1474,50 @@ class MainWindow(QMainWindow):
         self.lbl_z = QLabel()
         self.lbl_z.setObjectName("muted")
         self.lbl_z.setWordWrap(True)
+        self.chk_stepped = QCheckBox("Stepped sweeps")
+        self.chk_stepped.setChecked(self.settings.value("z/stepped", False, type=bool))
+        self.chk_stepped.setToolTip("Turn the fine focus by the same number of scale divisions, let go for about a "
+                                    "second, and repeat through focus (Start Z capture first, stop it at the end). "
+                                    "Each pause is one z position, so the heights are in µm whatever the speed of "
+                                    "each turn.")
+        self.chk_stepped.toggled.connect(lambda on: (self.settings.setValue("z/stepped", on),
+                                                     self._refresh_checklist()))
+        self.sp_step_div = QSpinBox()
+        self.sp_step_div.setRange(1, 200)
+        self.sp_step_div.setValue(self.settings.value("z/step_divisions", 1, type=int))
+        self.sp_step_div.setSuffix(" div")
+        self.sp_step_div.setToolTip("Scale divisions of the fine-focus knob per turn. About a third of the depth of "
+                                    "field per step is a good choice (shown below).")
+        self.sp_step_div.valueChanged.connect(lambda v: (self.settings.setValue("z/step_divisions", v),
+                                                         self._refresh_checklist()))
+        self.sp_knob = QDoubleSpinBox()
+        self.sp_knob.setRange(0.0, 1000.0)
+        self.sp_knob.setDecimals(3)
+        self.sp_knob.setSuffix(" µm")
+        self.sp_knob.setSpecialValueText("unknown")
+        self.sp_knob.setValue(self.settings.value("z/knob_um_per_div", 0.0, type=float))
+        self.sp_knob.setToolTip("Focus travel per scale division of the fine-focus knob. Typing a value (from the "
+                                "stand's specification) makes stepped heights ESTIMATED; 'Calibrate the knob' "
+                                "measures it against a step of known height and makes them CALIBRATED.")
+        self.sp_knob.editingFinished.connect(self._knob_edited)
+        self.btn_knob_cal = self._btn("Calibrate the knob from the step height…", lambda: self._calibrate_knob(),
+                                      "Make a stepped sweep over the edge of a shim whose thickness you measured "
+                                      "(micrometer), measure 'Step height A→B' on the result, then press this and "
+                                      "enter the thickness: the knob's µm per division is corrected to match.")
+        self.lbl_knob = QLabel()
+        self.lbl_knob.setObjectName("muted")
+        self.lbl_knob.setWordWrap(True)
         f = QFormLayout()
         f.addRow("Sweep direction", self.cmb_dir)
-        return section("5. Z scale", f, self.btn_z_travel, self.btn_z_ruler, self.btn_z_clear, self.lbl_z,
+        f.addRow(self.chk_stepped)
+        f.addRow("Step", self.sp_step_div)
+        f.addRow("Knob per division", self.sp_knob)
+        return section("5. Z scale", f, self.lbl_knob, self.btn_knob_cal, self.btn_z_travel, self.btn_z_ruler,
+                       self.btn_z_clear, self.lbl_z,
                        hint="The focus knob has no encoder. A hand sweep's heights are relative focus progression in "
-                            "camera frames, assuming an even knob speed. For µm, state the knob travel of a sweep; a "
-                            "stored µm-per-frame value is only an estimate for later sweeps.")
+                            "camera frames, assuming an even knob speed. For µm, use stepped sweeps with the knob's "
+                            "µm per division, or state the knob travel of a sweep; a stored µm-per-frame value is "
+                            "only an estimate for later sweeps.")
 
     def _page_inspect(self):
         self.cmb_override = QComboBox()
@@ -1649,7 +1715,7 @@ class MainWindow(QMainWindow):
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
             a.setShortcutContext(Qt.WindowShortcut)
-            a.triggered.connect(lambda: None if self._typing() else fn())
+            a.triggered.connect(lambda: None if self._typing() else (_log.info("key %s", key), fn()))
             self.addAction(a)
 
         for i in range(objlib.KEYED):  # keys follow the objective list, whatever it holds
@@ -1672,6 +1738,10 @@ class MainWindow(QMainWindow):
         return isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QPlainTextEdit))
 
     def notify(self, text: str, kind: str = "info"):
+        """Show a message to the user, and log it: what the user was told is in the log file (microtopos.logs)."""
+        _log.log(logging.WARNING if kind in ("warning", "error", "danger") else logging.INFO, "told the user (%s): %s",
+                 kind, text)
+        self.recent_messages.append(f"{time.strftime('%H:%M:%S')} {kind}: {text}")
         self.toast.show_message(text, kind)
 
     # ================================================================== sources & controls
@@ -1700,6 +1770,7 @@ class MainWindow(QMainWindow):
             self._on_source(self.cmb_source.currentIndex())
 
     def _on_source(self, idx: int):
+        _log.info("source selected: %s", self.cmb_source.itemText(idx))
         self._ae_active = False
         self._cancel_rotation_measure()
         info = self.cmb_source.itemData(idx)
@@ -1818,6 +1889,11 @@ class MainWindow(QMainWindow):
         self._ae_steps = 0
         self._ae_stalls = 0
         self._ae_seq = self.engine.snapshot().seq
+        # first let the camera's own automatic exposure pick its hidden gain for this scene (CameraSource.
+        # request_gain_prime): with a gain left low by an earlier scene no manual exposure brightens the image
+        seq = self.source.applied_seq
+        self._ae_prime_seq = seq if self.source.request_gain_prime() else None
+        self._ae_prime_t0 = time.time()
         self.btn_autoexp_once.setEnabled(False)
         QTimer.singleShot(600, self, self._auto_exposure_step)
 
@@ -1827,6 +1903,16 @@ class MainWindow(QMainWindow):
                 or self.engine.source_generation != getattr(self, "_ae_gen", -1)):
             self._ae_active = False
             self.btn_autoexp_once.setEnabled(isinstance(self.source, CameraSource))
+            return
+        if getattr(self, "_ae_prime_seq", None) is not None:
+            if self.source.applied_seq == self._ae_prime_seq:  # the capture thread is still priming the gain
+                if time.time() - self._ae_prime_t0 < AE_PRIME_TIMEOUT_S:
+                    QTimer.singleShot(300, self, self._auto_exposure_step)
+                    return
+                self.notify("One-shot exposure: the camera did not finish its automatic exposure.", "warning")
+            self._ae_prime_seq = None
+            self._ae_seq = self.engine.snapshot().seq  # judge only frames taken after the priming
+            QTimer.singleShot(300, self, self._auto_exposure_step)
             return
         s = self.engine.snapshot()
         if s.preview is None or s.seq == self._ae_seq or s.source_generation != self._ae_gen:
@@ -2132,11 +2218,12 @@ class MainWindow(QMainWindow):
         if obj is None:  # the combo is being refilled
             return
         self.obj = obj
+        _log.info("objective selected: %s", name)
         self.settings.setValue("objective", name)
-        # a mosaic made with another objective restarts (keeping insets as the checkbox says, plus the old mosaic as
-        # an overview inset); one made with this objective (an opened session) is kept and tracked into again
-        restarted = self.engine.set_objective(self.obj, restart_mosaic=True,
-                                              keep_insets=self.chk_keep_insets.isChecked())
+        # a mosaic made with another objective restarts, keeping its insets plus the old mosaic as an overview inset
+        # (mapping one area with several objectives is what insets are for; "Keep insets on reset" is only about
+        # Reset mosaic); one made with this objective (an opened session) is kept and tracked into again
+        restarted = self.engine.set_objective(self.obj, restart_mosaic=True, keep_insets=True)
         if self.sim_source is not None:
             self.sim_source.set_objective(self.obj)
         self.sp_ls.blockSignals(True)
@@ -2222,8 +2309,12 @@ class MainWindow(QMainWindow):
 
     def _reset_mosaic(self):
         self._cancel_rotation_measure()
-        self.engine.reset_mosaic(keep_insets=self.chk_keep_insets.isChecked())
-        self.notify("Mosaic cleared.")
+        keep = self.chk_keep_insets.isChecked()
+        before = (len(self.engine.mosaic.keyframes), len(self.engine.mosaic.insets))
+        self.engine.reset_mosaic(keep_insets=keep)
+        n = len(self.engine.mosaic.insets)
+        _log.info("mosaic reset: %d keyframes and %d insets before, %d insets kept", *before, n)
+        self.notify("Mosaic cleared." + (f" {n} inset(s) kept ('Keep insets on reset' is ticked)." if n else ""))
 
     # ================================================================== calibration actions
     def _reject_simulator_cal(self) -> bool:
@@ -2324,6 +2415,9 @@ class MainWindow(QMainWindow):
             self.notify("Select a hand-sweep result first: simulated or motor-measured heights already have Z.",
                         "warning")
             return
+        if r.get("z_mode") == "stepped":
+            self.notify("This stepped sweep's Z comes from the knob step: calibrate the knob instead.", "warning")
+            return
         if self.job is not None and self.job.isRunning():
             self.notify("Wait for the running job to finish.", "warning")
             return
@@ -2355,19 +2449,30 @@ class MainWindow(QMainWindow):
         f.addRow(bb)
         if dlg.exec() != QDialog.Accepted:
             return
-        new_sign = DIRECTIONS[direction.currentText()]
+        self._apply_result_z(r, travel.value(), direction.currentText(), keep.isChecked())
+
+    def _apply_result_z(self, r: dict, travel_um: float, direction: str, keep: bool) -> None:
+        """Rescale result `r` to `travel_um` of knob travel (0: relative, frames) moving the focal plane `direction`
+        (a DIRECTIONS key), and with `keep` store µm per frame for later sweeps: what Set Z… does after its dialog
+        (also reached from the control socket, gui/control.py)."""
+        if r.get("z_mode") == "stepped":
+            raise ValueError("a stepped sweep's Z comes from the knob step: calibrate the knob instead")
+        span = max(1.0, abs(r["z_last"] - r["z_first"]) / (r.get("z_um_per_frame_used") or 1.0))
+        _log.info("Set Z on %s: travel %g µm over %.0f frames, direction %s, keep %s", r.get("label"), travel_um,
+                  span, direction, keep)
+        new_sign = DIRECTIONS[direction]
         old_sign = r.get("z_sign") or 1
         old_scale = r.get("z_um_per_frame_used") or 1.0  # current µm (or frames) per source frame
-        if travel.value() > 0:
-            new_scale, unit, stat = travel.value() / span, units.UM, CalStatus.CALIBRATED.value
+        if travel_um > 0:
+            new_scale, unit, stat = travel_um / span, units.UM, CalStatus.CALIBRATED.value
         else:
             new_scale, unit, stat = 1.0, units.FRAMES, CalStatus.NOMINAL.value
         factor = (new_scale / old_scale) * ((new_sign or 1) / old_sign)
         meta = {"z_status": stat, "z_sign": new_sign, "z_orientation": "stated" if new_sign else "unknown",
                 "z_um_per_frame_used": new_scale if unit == units.UM else None,
-                "z_source": (f"knob travel {travel.value():g} µm over {span:.0f} frames (this sweep, even speed "
+                "z_source": (f"knob travel {travel_um:g} µm over {span:.0f} frames (this sweep, even speed "
                              f"assumed)" if unit == units.UM else "relative focus progression")}
-        if keep.isChecked() and unit == units.UM:
+        if keep and unit == units.UM:
             c = self.store.get(r["objective"])  # the result's objective, whatever is selected now
             c.z_um_per_frame = new_scale
             c.z_source = meta["z_source"].replace("this sweep", "from one sweep; an estimate for others")
@@ -2425,6 +2530,78 @@ class MainWindow(QMainWindow):
         self.store.save()
         self._refresh_checklist()
 
+    # the fine-focus knob belongs to the stand, not to an objective: its scale is kept in the settings
+    def knob(self) -> tuple[float, str, str]:
+        """(µm per division or 0, status CALIBRATED/ESTIMATED/NOMINAL, where the value came from)."""
+        um = self.settings.value("z/knob_um_per_div", 0.0, type=float)
+        if um <= 0:
+            return 0.0, CalStatus.NOMINAL.value, ""
+        return (um, self.settings.value("z/knob_status", CalStatus.ESTIMATED.value),
+                self.settings.value("z/knob_source", "typed in"))
+
+    def set_knob(self, um_per_div: float, status: str, source: str) -> None:
+        self.settings.setValue("z/knob_um_per_div", float(um_per_div))
+        self.settings.setValue("z/knob_status", status)
+        self.settings.setValue("z/knob_source", source)
+        self.settings.setValue("z/knob_date", today())
+        if abs(self.sp_knob.value() - um_per_div) > 1e-9:
+            self.sp_knob.blockSignals(True)
+            self.sp_knob.setValue(um_per_div)
+            self.sp_knob.blockSignals(False)
+        _log.info("knob scale set: %g µm/division, %s, %s", um_per_div, status, source)
+        self._refresh_checklist()
+
+    def _knob_edited(self):
+        v = self.sp_knob.value()
+        if abs(v - self.knob()[0]) >= 0.5 * 10 ** -self.sp_knob.decimals():  # not just the box's rounding of it
+            self.set_knob(v, CalStatus.ESTIMATED.value if v > 0 else CalStatus.NOMINAL.value,
+                          "typed in" if v > 0 else "")
+
+    def _calibrate_knob(self, reference_um: float | None = None) -> tuple[bool, str]:
+        """Correct the knob's µm per division so that the last 'Step height A→B' of a stepped-sweep result equals
+        `reference_um` (asked for when None). Rescales that result as well."""
+        r, m = self.result, getattr(self, "last_step", None)
+        why = ""
+        if r is None or r.get("z_mode") != "stepped":
+            why = "Select a stepped-sweep result first."
+        elif m is None or m.get("result_id") != r.get("result_id"):
+            why = "Measure 'Step height A→B' on this result first (A on the base, B on the shim)."
+        elif self.job is not None and self.job.isRunning():
+            why = "Wait for the running job to finish."
+        if why:
+            self.notify(why, "warning")
+            return False, why
+        if reference_um is None:
+            val, ok = QInputDialog.getDouble(self, "Calibrate the knob", "Thickness of the shim (µm), as measured "
+                                             "with the micrometer:", 100.0, 0.1, 10000.0, 2)
+            if not ok:
+                return False, "cancelled"
+            reference_um = val
+        measured = abs(m["step_height"])
+        if not measured > 0:
+            return self._refuse("The measured step is zero.")
+        factor = float(reference_um) / measured
+        divisions = r["z_step_um"] / r["z_knob_um_per_div"] if r.get("z_knob_um_per_div") else None
+        old = r.get("z_knob_um_per_div") or self.knob()[0]
+        new = old * factor
+        rel_se = m["standard_error"] / measured
+        src = (f"shim {reference_um:g} µm measured {measured:.4g} ± {m['standard_error']:.2g} µm (SE) at "
+               f"{old:.4g} µm/div, {r.get('objective')}, {today()}")
+        self.set_knob(new, CalStatus.CALIBRATED.value, src)
+        self.settings.setValue("z/knob_uncertainty_pct", round(100 * rel_se, 2))
+        step_um = new * divisions if divisions else r["z_step_um"] * factor
+        meta = {"z_status": CalStatus.CALIBRATED.value, "z_step_um": step_um, "z_knob_um_per_div": new,
+                "z_source": f"stepped sweep, knob {new:.4g} µm/division ({src})"}
+        self._start_job(Job(_rescale_job, r, factor, units.UM, label="Z"),
+                        lambda res: self._replace_result(r, {**res, **meta}), main=True)
+        self.notify(f"Knob calibrated: {new:.4g} µm per division (was {old:.4g}; step {measured:.4g} → "
+                    f"{reference_um:g} µm, ±{100 * rel_se:.1f} % from the step fit alone).", "success")
+        return True, f"{new:.6g} µm/division"
+
+    def _refuse(self, why: str) -> tuple[bool, str]:
+        self.notify(why, "warning")
+        return False, why
+
     def _arm_repeat(self):
         if self.result is None:
             self.notify("Make a first sweep, then press this and sweep again without moving X-Y.", "warning")
@@ -2474,6 +2651,19 @@ class MainWindow(QMainWindow):
                         "warning", (c.z_source + " — an estimate for new sweeps (same knob speed assumed); state "
                                     "each sweep's travel for CALIBRATED heights") if c.z_um_per_frame
                         else "New hand sweeps: relative focus progression in camera frames")
+        knob_um, knob_status, knob_src = self.knob()
+        if self.chk_stepped.isChecked():
+            step = self.sp_step_div.value() * knob_um
+            self.chip_z.set(f"Z STEP {step:.3g} µm {'CAL' if knob_status == CalStatus.CALIBRATED.value else 'EST'}"
+                            if knob_um else "Z STEP: knob unknown",
+                            "success" if knob_status == CalStatus.CALIBRATED.value else "warning",
+                            f"Stepped sweeps: {self.sp_step_div.value()} division(s) per step; knob {knob_src}"
+                            if knob_um else "Enter or calibrate the knob's µm per division (Z scale step)")
+        dof, step = self.obj.dof_um, self.sp_step_div.value() * knob_um
+        self.lbl_knob.setText(
+            f"Knob: {knob_um:.4g} µm per division, {knob_status} ({knob_src}). Step {step:.3g} µm = "
+            f"{step / dof:.2f} × this objective's depth of field ({dof:.3g} µm); about 0.3 is a good step."
+            if knob_um else "Knob: µm per division unknown; stepped sweeps need it.")
         self.chip_rad.set("DARK/FLAT ✓" if rad else "DARK/FLAT —", "success" if rad else "neutral")
         # Camera calibration belongs to the real objective. The synthetic specimen has its own known scales.
         self.chip_xy.setVisible(not sim)
@@ -2508,7 +2698,7 @@ class MainWindow(QMainWindow):
             return f" · display stretched {self._stretch[0]:.0f}–{self._stretch[1]:.0f} DN"
         p99 = frame_percentile(preview, 99)
         if p99 < DARK_P99_DN:
-            return f" · very dark image (99 % of pixels ≤ {p99:.0f} DN): check the lamp, or tick Stretch brightness"
+            return f" · very dark image (99 % of pixels ≤ {p99:.0f} DN): press Set once (the camera re-chooses its gain), check the light, or tick Stretch brightness"
         return ""
 
     def _tick(self):
@@ -2795,6 +2985,11 @@ class MainWindow(QMainWindow):
         return units.label((self.result or {}).get("z_unit", "frames"))
 
     def _on_sweep(self, cap: SweepCapture):
+        if not cap.usable:
+            # an incidental refocus: say why nothing was built, but never let it replace a kept sweep
+            if self.chk_autorec.isChecked():
+                self._reconstruct(cap)
+            return
         self.last_cap = cap
         self.btn_lastsweep.setEnabled(True)
         self.btn_lastsweep.setText(f"Reconstruct last sweep ({len(cap.frames)} frames)")
@@ -2890,9 +3085,29 @@ class MainWindow(QMainWindow):
                 "z_source": zsrc or (cal.z_source if zstat == CalStatus.ESTIMATED.value else ""),
                 "sweep_seq_range": [cap.seqs[0], cap.seqs[-1]] if cap.seqs else None}
         sample_pos = np.asarray(cap.seqs, float) if cap.seqs and z is None else None
-        job = Job(_reconstruct_job, cap.frames, z, obj, um, unit, zcal, st, label="Reconstruction",
-                  sample_pos=sample_pos, z_sign=sign if z is None else None, color_frames=cap.color_frames,
-                  lateral_ca=cap.lateral_ca)
+        knob_um, knob_status, knob_src = self.knob()
+        if z is None and self.chk_stepped.isChecked():
+            if not cap.manual:
+                # the engine ends a detected sweep when the focus stops moving, i.e. at the first pause
+                self.notify("Stepped sweeps: use Start Z capture, turn the knob step by step, then Finish Z capture. "
+                            "A focus movement found on its own ends at the first pause: not reconstructed.",
+                            "warning")
+                return
+            if knob_um <= 0:
+                self.notify("Stepped sweeps need the knob's µm per division (Z scale step): not reconstructed.",
+                            "warning")
+                return
+            div = self.sp_step_div.value()
+            step = div * knob_um
+            meta.update(z_status=knob_status, z_knob_um_per_div=knob_um,
+                        z_source=f"stepped sweep, {div} division(s) of {knob_um:g} µm ({knob_src})")
+            job = Job(_stepped_job, cap.frames, step, obj, um, label="Reconstruction", z_sign=sign, settings=st,
+                      color_frames=cap.color_frames, lateral_ca=cap.lateral_ca,
+                      step_source=f"{div} div x {knob_um:g} µm/div, {knob_status.lower()}")
+        else:
+            job = Job(_reconstruct_job, cap.frames, z, obj, um, unit, zcal, st, label="Reconstruction",
+                      sample_pos=sample_pos, z_sign=sign if z is None else None, color_frames=cap.color_frames,
+                      lateral_ca=cap.lateral_ca)
         if self._start_job(job, lambda r: self._on_result({**r, **meta}), main=True):
             self.notify(f"Focus sweep captured ({len(cap.frames)} frames). Reconstructing…")
 
@@ -3509,12 +3724,14 @@ class MainWindow(QMainWindow):
         box.setTextFormat(Qt.RichText)
         return box.exec() == QMessageBox.Save
 
-    def _export(self, fmt, title, name, filt, what, invalid):
-        if not (self._need_result() and (p := self._save_path(title, name, filt))):
-            return
+    def _export(self, fmt, title, name, filt, what, invalid, path: str | None = None) -> list | None:
+        """Export the selected result. With `path` (the control socket) there is no file dialog and no confirmation:
+        the caller named the file. Returns the paths written, None when nothing was."""
+        if not (self._need_result() and (p := path or self._save_path(title, name, filt))):
+            return None
         r = self.result
-        if not self._confirm_export(p, what, units.label(r["z_unit"]), invalid):
-            return
+        if path is None and not self._confirm_export(p, what, units.label(r["z_unit"]), invalid):
+            return None
         prov = {k: r.get(k) for k in ("label", "result_id", "objective", "z_status", "z_orientation",
                                       "lateral_status", "form_name", "lambda_s_um", "lambda_c_um", "timestamp")}
         prov["software"] = f"MicroTopos {__version__}"
@@ -3522,8 +3739,10 @@ class MainWindow(QMainWindow):
             paths = export.export_height(p, fmt, r["sl_surface"], r["um_per_px"], r["z_unit"], prov,
                                          f"MicroTopos {r['objective']} {r.get('z_status')}")
             self.notify(f"Saved {paths[0]} (+ mask and provenance)", "success")
+            return paths
         except OSError as e:
             self.notify(f"Export failed, nothing written: {e}", "danger")
+            return None
 
     def _export_still(self):
         sr = self.sr_result
@@ -4007,6 +4226,7 @@ class MainWindow(QMainWindow):
         except ValueError as e:
             self.notify(str(e), "warning")
             return
+        self.last_step = {**m, "result_id": r.get("result_id")}
         zl = units.label(r["z_unit"])
         self.lbl_height.setText(f"Step A→B: {m['step_height']:+.4g} {zl}  (SE ±{m['standard_error']:.4g} {zl}, "
                                 f"{m['pixels_a']}/{m['pixels_b']} px)")
@@ -4029,6 +4249,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         self._closing = True
+        if self.control is not None:
+            self.control.stop()
         self._brk = None
         self._ca_req = None
         self._ae_active = False

@@ -22,6 +22,7 @@ import logging
 import os
 from pathlib import Path
 
+import shiboken6
 from PySide6.QtCore import QObject
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QAbstractButton
@@ -71,7 +72,13 @@ class ControlServer(QObject):
             s = self.server.nextPendingConnection()
             self._buf[s] = b""
             s.readyRead.connect(lambda s=s: self._read(s))
-            s.disconnected.connect(lambda s=s: (self._buf.pop(s, None), s.deleteLater()))
+            s.disconnected.connect(lambda s=s: self._drop(s))
+
+    def _drop(self, s: QLocalSocket):
+        self._buf.pop(s, None)
+        # On Windows a pipe can report `disconnected` while the server is closing, after Qt deleted the socket.
+        if shiboken6.isValid(s):
+            s.deleteLater()
 
     def _read(self, s: QLocalSocket):
         self._buf[s] = self._buf.get(s, b"") + bytes(s.readAll())

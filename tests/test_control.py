@@ -57,7 +57,8 @@ def _ask(qapp, req: dict, timeout=20.0) -> dict:
 
 def test_status_and_refusals_over_the_socket(window, qapp):
     pointer = ctl.runtime_dir() / "control-latest"
-    assert pointer.read_text().strip() == window.control.name and os.path.exists(window.control.name)
+    assert pointer.read_text().strip() == window.control.name and window.control.server.isListening()
+    assert os.name == "nt" or os.path.exists(window.control.name)  # a socket file on POSIX, a named pipe on Windows
     r = _ask(qapp, {"cmd": "status"})
     assert r["ok"] and r["result"]["objective"] == window.obj.name and r["result"]["tab"] == "Live"
     assert r["result"]["recording"] is False and "keyframes" in r["result"]["mosaic"]

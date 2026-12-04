@@ -1,6 +1,6 @@
 """MicroTopos: encoderless computational microscopy and surface metrology."""
 
-__version__ = "0.13.1"
+__version__ = "0.14.0"
 
 
 def safe_console() -> None:

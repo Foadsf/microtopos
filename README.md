@@ -84,6 +84,8 @@ v0.14.0 adds heights in µm without the even-knob-speed assumption, and makes th
   objective or result, record, Set Z, stepped-sweep settings, step height, knob calibration, profile, export and
   screenshot. `status` includes the selected result's Report warnings and its z scale (stepped: the pauses found).
   There is no command that runs code. `--no-control` starts the GUI without it.
+- The window still opens in the **light theme** on a new profile (View → Dark theme switches and is remembered); a
+  test keeps that default. On Windows the control socket no longer touches a pipe Qt has already deleted.
 - **Reconstruct last sweep** keeps the last real sweep: a later focus movement too small to be a sweep no longer
   replaces it (it did on the microscope, losing a 240-frame capture to a 92-frame refocus).
 

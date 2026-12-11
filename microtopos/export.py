@@ -53,6 +53,13 @@ def write_sidecar(path: Path | str, info: dict) -> Path:
     """Provenance JSON beside an export (units, scale, how invalid pixels were written)."""
     return _atomic_bytes(path, json.dumps(_jsonable(info), indent=2, allow_nan=False).encode("utf-8"))
 
+def _gsf_text(title: str) -> str:
+    """One GSF header value: printable ASCII only. A newline in a title (the objective name is user-editable)
+    would inject arbitrary header lines, and a non-ASCII character would crash the ASCII header encode; both
+    become '?' instead."""
+    return "".join(c if 32 <= ord(c) < 127 else "?" for c in str(title))
+
+
 def write_gwyddion_gsf(
     filepath: Path | str,
     height_map: np.ndarray,
@@ -86,11 +93,11 @@ def write_gwyddion_gsf(
         "YOffset = 0.0",
         "XYUnits = m",
         f"ZUnits = {z_unit}",
-        f"Title = {title}",
+        f"Title = {_gsf_text(title)}",
         f"NaNFillValue = {fill_val:.9e}",
         "",
     ]
-    header_bytes = "\n".join(header_lines).encode("ascii")
+    header_bytes = "\n".join(header_lines).encode("ascii", errors="replace")
     # GSF spec: pad with 1 to 4 NUL bytes so total header length is divisible by 4
     pad_len = 4 - (len(header_bytes) % 4)
     header_padded = header_bytes + (b"\x00" * pad_len)
@@ -289,10 +296,18 @@ def write_report_bundle(folder: Path | str, result: dict, versions: dict) -> lis
                 raise ExportError(f"short write for {name}")
         json.loads((stage / "report.json").read_text(encoding="utf-8"))  # parses strictly
         done = []
-        for name in files:
-            os.replace(stage / name, out / name)
-            done.append(out / name)
-        return done
+        try:
+            for name in files:
+                existed = (out / name).exists()
+                os.replace(stage / name, out / name)
+                done.append((out / name, existed))
+        except BaseException:
+            # a failed move must not leave a partial bundle: remove every file this call moved in, and re-raise
+            for path, existed in done:
+                if not existed:
+                    path.unlink(missing_ok=True)
+            raise
+        return [p for p, _ in done]
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -407,6 +422,12 @@ def export_height(path: Path | str, fmt: str, height: np.ndarray, um_per_px: flo
     from . import units
 
     p = Path(path)
+    # the mask and provenance are written beside the height map: refusing here, before anything is written,
+    # keeps an existing set intact instead of silently replacing part of it (the control socket already refuses
+    # an existing height file; this covers the derived files it could not see).
+    for derived in (p.with_suffix(".mask.png"), p.with_suffix(".json")):
+        if derived.exists():
+            raise ExportError(f"{derived} exists; pick a new name")
     is_um = units.is_um(z_unit)
     info = {"file": p.name, "format": fmt, "pixel_um": um_per_px, "z_unit": units.label(z_unit),
             "shape": list(height.shape), "valid_fraction": float(np.mean(np.isfinite(height))),

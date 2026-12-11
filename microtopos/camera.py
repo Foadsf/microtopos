@@ -145,15 +145,18 @@ class V4L2Controls:
     def list(self) -> dict[str, dict]:
         if not self.available:
             return {}
-        with self._lock:
-            try:
-                out = subprocess.run(["v4l2-ctl", "-d", self.path, "--list-ctrls"], capture_output=True, text=True,
-                                     timeout=3, check=False).stdout
-                self.last_error = None
-            except (subprocess.SubprocessError, OSError) as e:
+        # the subprocess runs without the lock (AGENTS.md: never hold a lock across a subprocess call); the lock
+        # only guards the short `last_error` update
+        try:
+            out = subprocess.run(["v4l2-ctl", "-d", self.path, "--list-ctrls"], capture_output=True, text=True,
+                                 timeout=3, check=False).stdout
+        except (subprocess.SubprocessError, OSError) as e:
+            with self._lock:
                 self.last_error = str(e)
-                _log.warning("v4l2-ctl --list-ctrls on %s failed: %s", self.path, e)
-                return {}
+            _log.warning("v4l2-ctl --list-ctrls on %s failed: %s", self.path, e)
+            return {}
+        with self._lock:
+            self.last_error = None
         ctrls = {}
         for line in out.splitlines():
             m = re.match(r"\s*(\w+)\s+0x[0-9a-f]+\s+\((\w+)\)\s*:\s*(.*)", line)
@@ -164,24 +167,29 @@ class V4L2Controls:
         return ctrls
 
     def set(self, **values) -> dict[str, int]:
-        """Set controls in order and return what the device reports afterwards."""
+        """Set controls in order and return what the device reports afterwards.
+
+        One control failing does not discard the rest: the failure is recorded in `last_error`, the remaining
+        controls are still tried, and the return is the final read-back of everything asked for."""
         if not self.available:
             return {}
-        with self._lock:
-            for k, v in values.items():
-                try:
-                    r = subprocess.run(["v4l2-ctl", "-d", self.path, f"--set-ctrl={k}={int(v)}"],
-                                       capture_output=True, text=True, timeout=3, check=False)
-                except (subprocess.SubprocessError, OSError) as e:
+        for k, v in values.items():
+            try:
+                r = subprocess.run(["v4l2-ctl", "-d", self.path, f"--set-ctrl={k}={int(v)}"],
+                                   capture_output=True, text=True, timeout=3, check=False)
+            except (subprocess.SubprocessError, OSError) as e:
+                with self._lock:
                     self.last_error = str(e)
-                    _log.warning("v4l2-ctl %s: setting %s=%s failed: %s", self.path, k, int(v), e)
-                    return {}
-                if r.returncode:
-                    _log.warning("v4l2-ctl %s: setting %s=%s exited %d: %s", self.path, k, int(v), r.returncode,
-                                 (r.stderr or r.stdout).strip())
-                else:
-                    _log.debug("v4l2-ctl %s: set %s=%s", self.path, k, int(v))
+                _log.warning("v4l2-ctl %s: setting %s=%s failed: %s", self.path, k, int(v), e)
+                continue
+            if r.returncode:
+                _log.warning("v4l2-ctl %s: setting %s=%s exited %d: %s", self.path, k, int(v), r.returncode,
+                             (r.stderr or r.stdout).strip())
+            else:
+                _log.debug("v4l2-ctl %s: set %s=%s", self.path, k, int(v))
         cur = self.list()
+        if not cur:
+            return {}  # the device cannot be read back at all: no read-back to report (and last_error says why)
         got = {k: cur.get(k, {}).get("value") for k in values}
         _log.debug("v4l2-ctl %s: device reports %s", self.path, got)
         return got
@@ -251,10 +259,20 @@ class FrameSource:
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"{CAPTURE_THREAD_PREFIX}{self.source_id}")
         self._thread.start()
 
-    def stop(self):
+    STOP_JOIN_S = 10.0  # how long stop() waits for the capture thread (gain priming alone takes up to ~4 s)
+
+    def stop(self) -> bool:
+        """Signal the capture thread to stop and wait for it. Returns True when the thread ended; False (and a
+        warning) when it is still alive after STOP_JOIN_S — the caller must not start a replacement source on
+        top of a thread that is still publishing to the old one."""
         self._running = False
-        if self._thread:
-            self._thread.join(timeout=2)
+        if self._thread is not None:
+            self._thread.join(timeout=self.STOP_JOIN_S)
+            if self._thread.is_alive():
+                _log.warning("capture thread %s did not stop within %.0f s; it is still running",
+                             self._thread.name, self.STOP_JOIN_S)
+                return False
+        return True
 
     def _publish(self, frame, truth=None, ts: float | None = None, step: int = 1, jpeg=None):
         """Publish a frame. ts: capture time in seconds (default: now); step: source frames since the previous

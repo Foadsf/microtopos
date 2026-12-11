@@ -318,7 +318,12 @@ class LiveEngine:
         objective change, parcentred objectives. While tracking is lost the camera's last known position is used:
         an objective change loses the track itself (the view changes) before the new objective is selected. When
         the camera is not tracked into the old mosaic at all (another objective or camera mode) its position there
-        is unknown: then nothing can be placed and no inset is kept."""
+        is unknown: then nothing can be placed and no inset is kept. An old mosaic with no keyframes at all is
+        not that case: no frame was ever tracked into it, so the camera has not moved within it (the first
+        tracked frame always adds a keyframe, so x/y are still the origin), and its insets already sit in the
+        frame whose origin is the camera's current place — the same place the new mosaic starts from. They are
+        therefore kept unshifted, on the same "the stage does not move before the next frame" assumption as the
+        anchored case, and no "without its insets" message is logged for them."""
         m = self.mosaic
         shape = m.frame_shape or (tuple(self._snap.preview_shape) if self._snap.preview_shape[0] else None)
         um_new = self._preview_um(obj, shape) if shape else None

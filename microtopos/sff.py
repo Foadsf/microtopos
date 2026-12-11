@@ -437,7 +437,8 @@ def theoretical_fwhm_um(objective, um_per_px: float, measure_fn, texture: np.nda
     response; the 75th percentile of the response map stands for the field; the sampling step is dof/3 and the
     range +-4 dof; NA below 0.24 is refused (flat response). Returns None when the response carries no focus
     information (objective not usable, zero or non-finite energy, or a half-maximum not bracketed inside the
-    search range): a blank crop must not yield the search width.
+    search range): a blank crop must not yield the search width. Also None when the texture is too small for
+    the 20 px border cut (crop 40 px or less on a side): the cut would leave an empty crop.
     """
     if objective is None or not np.isfinite(objective.na) or objective.na <= 0:
         return None
@@ -454,6 +455,10 @@ def theoretical_fwhm_um(objective, um_per_px: float, measure_fn, texture: np.nda
     h, w = texture.shape
     c = min(h, w, 256) // 2
     tex = texture[h // 2 - c:h // 2 + c, w // 2 - c:w // 2 + c].astype(np.float32)
+    if min(tex.shape) <= 40:
+        # The 20 px border cut in response() would leave an empty crop and np.percentile would raise:
+        # a texture this small carries no focus information at this cut.
+        return None
     airy = objective.airy_sigma_um
 
     def response(d: float) -> float:

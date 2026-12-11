@@ -49,6 +49,41 @@ def _pretend_pyserial(monkeypatch, version: str | None):
         monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(__version__=version))
 
 
+def _load_build_script():
+    """packaging/build.py as a module (importing it must not run the build: the work lives in main())."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("microtopos_build", ROOT / "packaging" / "build.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.characterization("tests_bite swaps only the microtopos package, so it cannot judge "
+                              "packaging/build.py; checked by hand: restoring the old build.py makes both fail")
+def test_build_names_an_unsupported_platform_plainly():
+    """AP-14: an unlisted platform is a readable error naming the platform, not a bare KeyError."""
+    build = _load_build_script()
+    assert build.system_name("Linux") == "linux"
+    assert build.system_name("Darwin") == "macos"
+    with pytest.raises(SystemExit, match="unsupported platform 'Plan 9'"):
+        build.system_name("Plan 9")
+
+
+@pytest.mark.characterization("tests_bite swaps only the microtopos package, so it cannot judge "
+                              "packaging/build.py; checked by hand: restoring the old build.py makes both fail")
+def test_build_refuses_a_missing_dist_artefact_with_its_path(tmp_path):
+    """AP-14: a PyInstaller run that produced no artefact fails naming the expected path, not with a bare
+    FileNotFoundError from the copy."""
+    build = _load_build_script()
+    missing = tmp_path / "dist" / "microtopos"
+    with pytest.raises(SystemExit, match=str(missing)):
+        build.require_artefact(missing)
+    present = tmp_path / "x"
+    present.write_bytes(b"x")
+    assert build.require_artefact(present) == present
+
+
 def test_pyserial_version_is_none_without_the_library_and_the_library_version_with_it(monkeypatch):
     _pretend_pyserial(monkeypatch, None)
     assert stage.pyserial_version() is None

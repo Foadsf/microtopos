@@ -96,6 +96,33 @@ def test_screenshot_renders_the_window(window, qapp, tmp_path):
     assert r["ok"] and p.stat().st_size > 1000 and p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
+def test_screenshot_refuses_an_existing_file(window, qapp, tmp_path):
+    """AP-2: a screenshot must never silently overwrite an existing file."""
+    p = tmp_path / "w.png"
+    p.write_bytes(b"keep me")
+    r = _ask(qapp, {"cmd": "screenshot", "path": str(p)})
+    assert not r["ok"] and "exists" in r["error"]
+    assert p.read_bytes() == b"keep me"
+
+
+def test_export_refuses_an_existing_mask_or_sidecar(window, qapp, tmp_path):
+    """AP-2: export refuses when the derived mask/sidecar already exists, and writes nothing at all."""
+    import numpy as np
+
+    window.result = {"label": "#1", "sl_surface": np.zeros((4, 4)), "um_per_px": 1.0, "z_unit": "um",
+                     "objective": "10x / 0.25", "z_status": "NOMINAL"}
+    p = tmp_path / "h.gsf"
+    (tmp_path / "h.mask.png").write_bytes(b"keep me")
+    r = _ask(qapp, {"cmd": "export", "fmt": "gsf", "path": str(p)})
+    assert not r["ok"] and "exists" in r["error"]
+    assert not p.exists() and (tmp_path / "h.mask.png").read_bytes() == b"keep me"
+    (tmp_path / "h.mask.png").unlink()
+    (tmp_path / "h.json").write_text("keep me", encoding="utf-8")
+    r = _ask(qapp, {"cmd": "export", "fmt": "gsf", "path": str(p)})
+    assert not r["ok"] and "exists" in r["error"]
+    assert not p.exists() and (tmp_path / "h.json").read_text(encoding="utf-8") == "keep me"
+
+
 def test_stepped_settings_over_the_socket(window, qapp):
     """Stepped sweeps, divisions and a typed knob scale are set and read back; a typed scale is an ESTIMATE."""
     r = _ask(qapp, {"cmd": "stepped", "on": True, "divisions": 3, "knob_um": 9.5})

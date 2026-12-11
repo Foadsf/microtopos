@@ -7,11 +7,12 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 from conftest import started_threads, threads_left_running
 
 from microtopos import calibration, live, objectives
-from microtopos.camera import CAPTURE_THREAD_PREFIX, SimulatorSource
+from microtopos.camera import CAPTURE_THREAD_PREFIX, FrameSource, SimulatorSource
 
 
 def _source() -> SimulatorSource:
@@ -51,6 +52,23 @@ def test_a_source_that_is_dropped_without_stop_is_reported_until_it_is_stopped()
     finally:
         src.stop()
     assert threads_left_running(before, grace_s=0.2) == []
+
+
+def test_stop_reports_a_capture_thread_that_will_not_end(monkeypatch):
+    """AP-10: stop() waits longer than the old 2 s and says so when the thread is still alive, instead of
+    silently returning while the capture thread keeps publishing."""
+
+    class _StuckSource(FrameSource):
+        def _run(self):
+            time.sleep(2)  # ignores _running, like a thread blocked in gain priming or a device call
+
+    monkeypatch.setattr(FrameSource, "STOP_JOIN_S", 0.2)
+    src = _StuckSource()
+    src.start()
+    time.sleep(0.05)
+    assert src.stop() is False
+    time.sleep(2.0)
+    assert src.stop() is True  # the thread ended meanwhile; a second stop succeeds
 
 
 def _run_module_with_conftest(tmp_path, test_src: str) -> str:

@@ -47,6 +47,31 @@ def _find(pid: int | None) -> str:
     return pointer.read_text(encoding="utf-8").strip()
 
 
+def _readline_with_timeout(f, timeout: float) -> bytes:
+    """One blocking pipe read with a deadline. A Windows named pipe opened as a file has no timeout of its own,
+    so the read runs on a daemon thread and the caller waits at most `timeout` seconds for it (code-read only:
+    there is no Windows machine here to run it on)."""
+    import queue
+    import threading
+
+    q: queue.Queue[bytes | BaseException] = queue.Queue()
+
+    def _read():
+        try:
+            q.put(f.readline())
+        except BaseException as e:  # noqa: BLE001 - report the failure to the waiting thread
+            q.put(e)
+
+    threading.Thread(target=_read, daemon=True).start()
+    try:
+        line = q.get(timeout=timeout)
+    except queue.Empty as exc:
+        raise TimeoutError(f"no reply within {timeout:g} s") from exc
+    if isinstance(line, BaseException):
+        raise line
+    return line
+
+
 def request(req: dict, pid: int | None = None, timeout: float = 30.0) -> dict:
     """Send one request, return the reply dict."""
     name = _find(pid)
@@ -54,7 +79,7 @@ def request(req: dict, pid: int | None = None, timeout: float = 30.0) -> dict:
     if sys.platform == "win32":
         with open(rf"\\.\pipe\{name}", "r+b", buffering=0) as f:
             f.write(data)
-            line = f.readline()
+            line = _readline_with_timeout(f, timeout)
     else:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
@@ -124,14 +149,18 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if a.cmd == "raw":
-        req = json.loads(a.json)
+        raw = a.json
     else:
-        req = {k: v for k, v in vars(a).items() if k not in ("pid", "timeout") and v is not None}
-        if a.cmd in ("export", "screenshot"):
-            req["path"] = str(Path(os.path.expanduser(req["path"])).absolute())
-        if a.cmd == "buttons":
-            req["all"] = bool(req.get("all"))
+        raw = None
     try:
+        if raw is not None:
+            req = json.loads(raw)  # a malformed raw request is "no answer", not a traceback (exit 2)
+        else:
+            req = {k: v for k, v in vars(a).items() if k not in ("pid", "timeout") and v is not None}
+            if a.cmd in ("export", "screenshot"):
+                req["path"] = str(Path(os.path.expanduser(req["path"])).absolute())
+            if a.cmd == "buttons":
+                req["all"] = bool(req.get("all"))
         reply = request(req, a.pid, a.timeout)
     except (OSError, ValueError) as e:
         print(f"microtopos-ctl: no answer: {e}", file=sys.stderr)

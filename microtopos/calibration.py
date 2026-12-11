@@ -110,8 +110,15 @@ class ObjectiveCalibration:
 
 
 def radiometric_key(shape: tuple[int, int], exposure: float | None) -> str:
+    """Key of a dark/flat frame: "WxH@exposure". Exposure is keyed at 0.1 ms precision, as recorded: rounding
+    to whole ms made darks recorded at e.g. 7.8 ms and 8.4 ms share the key "@8", so the wrong one was
+    applied. Whole-ms exposures keep their historic key ("WxH@8"), so darks/flats recorded at a whole-ms
+    exposure still match; a dark recorded at a fractional exposure under an old integer key no longer
+    matches and must be re-recorded (a miss leaves the frame uncorrected, a wrong dark would corrupt it).
+    """
     h, w = shape[:2]
-    return f"{w}x{h}@{'auto' if exposure is None else round(exposure)}"
+    exp = "auto" if exposure is None else f"{round(float(exposure), 1):g}"
+    return f"{w}x{h}@{exp}"
 
 
 def today() -> str:

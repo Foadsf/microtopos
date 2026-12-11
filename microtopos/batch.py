@@ -78,8 +78,13 @@ def run_batch(recording: str | Path, outdir: str | Path, objective: str = "10x /
             sweeps.append(entry)
             log(f"sweep {k}: not reconstructed: {e}")
             continue
-        r.update(z_status="CALIBRATED" if z_um_per_frame else "NOMINAL",
+        r.update(z_status="ESTIMATED" if z_um_per_frame else "NOMINAL",
                  lateral_status=cal.lateral_status_for(cap.shape[1], cap.shape[0]).value)
+        if z_um_per_frame:
+            # A value typed on the command line is stated, not measured against a reference for this
+            # data: ESTIMATED, never CALIBRATED (calibration.py; run_stepped does the same).
+            r["z_source"] = (f"hand sweep, {z_um_per_frame:g} µm per frame "
+                             "(--z-um-per-frame, as stated)")
         d = out / f"sweep-{k:02d}"
         export.write_report_bundle(d, r, {"microtopos": __version__})
         export.export_height(d / "height.tif", "tif", r["sl_surface"], r["um_per_px"], r["z_unit"])
@@ -93,7 +98,8 @@ def run_batch(recording: str | Path, outdir: str | Path, objective: str = "10x /
                "frames": len(man.files), "corrupt_frames": corrupt, "manifest_warnings": man.warnings,
                "objective": objective, "objective_spec": obj.to_dict(), "z_um_per_frame": z_um_per_frame, "direction": direction,
                "lateral_um_per_px_full": lateral_um_per_px_full, "proc_width": st.proc_width, "measure": st.measure,
-               "engine_errors": eng.errors, "sweeps": sweeps}
+               "engine_errors": eng.errors, "sweeps": sweeps,
+               "ok": sum("error" not in x for x in sweeps)}
     (out / "batch.json").write_text(json.dumps(export._jsonable(summary), indent=1, allow_nan=False),
                                     encoding="utf-8")
     return summary
@@ -145,7 +151,8 @@ def run_stepped(recording: str | Path, outdir: str | Path, objective: str, step_
                "frames": len(man.files), "corrupt_frames": corrupt, "manifest_warnings": man.warnings,
                "objective": objective, "objective_spec": obj.to_dict(), "stepped_um": step_um,
                "direction": direction, "lateral_um_per_px_full": lateral_um_per_px_full,
-               "proc_width": st.proc_width, "measure": st.measure, "sweeps": [entry]}
+               "proc_width": st.proc_width, "measure": st.measure, "sweeps": [entry],
+               "ok": 0 if "error" in entry else 1}
     (out / "batch.json").write_text(json.dumps(export._jsonable(summary), indent=1, allow_nan=False),
                                     encoding="utf-8")
     return summary
@@ -211,7 +218,8 @@ def main(argv=None):
         sys.exit(str(e))
     ok = sum("error" not in x for x in s["sweeps"])
     print(f"{len(s['sweeps'])} sweep(s) detected, {ok} reconstructed; summary in {Path(a.outdir) / 'batch.json'}")
-    sys.exit(0 if s["sweeps"] else 2)
+    # Non-zero unless every detected sweep reconstructed: a batch in which all sweeps failed used to exit 0.
+    sys.exit(0 if s["sweeps"] and ok == len(s["sweeps"]) else 2)
 
 
 if __name__ == "__main__":

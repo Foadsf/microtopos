@@ -1,9 +1,11 @@
 """tools/tests_bite.py, run end to end on a throw-away repository with a known answer.
 
-The repository has a base commit and a change. The change fixes `scale`, adds a module, and brings six tests:
-one that fails on the base (it tests the change), one that passes there (it does not), one parametrized test
-with a single failing set, one in a module the base cannot import, and two marked as characterization, one of
-them without a reason. The tool has to name exactly the vacuous test and the unexplained mark.
+The repository has a base commit and a change. The change fixes `scale`, adds a module, and brings eight
+new or changed tests: one that fails on the base (it tests the change), one that passes there (it does not),
+one parametrized test with a single failing set, one in a module the base cannot import, one that passes on
+the base for every non-skipped set and skips for another (vacuous despite the skip), one in a renamed file
+(judged under its new name), and two marked as characterization, one of them without a reason. The tool has
+to name exactly the vacuous tests and the unexplained mark.
 """
 
 from __future__ import annotations
@@ -35,6 +37,11 @@ def test_vacuous():
 @pytest.mark.parametrize("x, want", [(0, 0), (1, 3)])
 def test_one_set_bites(x, want):
     assert scale(x) == want
+
+
+@pytest.mark.parametrize("x, want", [(0, 1), pytest.param(1, 2, marks=pytest.mark.skip(reason="trivial"))])
+def test_skip_mixed(x, want):
+    assert offset(x) == want
 
 
 @pytest.mark.characterization("offset was already right; this pins it")
@@ -86,6 +93,13 @@ def repo(tmp_path):
         def test_untouched():
             assert scale(0) == 0
     ''')
+    _write(repo / "tests" / "test_rename_me.py", '''
+        from microtopos import offset
+
+
+        def test_renamed():
+            assert offset(0) == 1
+    ''')
     _git(repo, "init", "-q", "-b", "base")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
@@ -101,6 +115,7 @@ def repo(tmp_path):
         def test_new_module():
             assert ANSWER == 42
     ''')
+    _git(repo, "mv", "tests/test_rename_me.py", "tests/test_renamed.py")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "change")
     return repo
@@ -111,11 +126,13 @@ def test_names_the_vacuous_test_and_the_unexplained_mark(repo):
     errors = sorted(line.strip() for line in p.stdout.splitlines() if "ERROR" in line)
     assert errors == [
         "ERROR characterization mark without a reason: tests/test_new.py::test_marked_without_reason",
+        "ERROR passes on the base without this branch's change: tests/test_new.py::test_skip_mixed",
         "ERROR passes on the base without this branch's change: tests/test_new.py::test_vacuous",
+        "ERROR passes on the base without this branch's change: tests/test_renamed.py::test_renamed",
     ], p.stdout + p.stderr
     assert p.returncode == 1
-    assert "6 new or changed test function(s)" in p.stdout  # test_untouched is not among them
-    assert "3 of 4 judged test(s) fail on the base; 1 pass there; 0 not judged; 1 marked characterization" in p.stdout
+    assert "8 new or changed test function(s)" in p.stdout  # test_untouched is not among them
+    assert "3 of 6 judged test(s) fail on the base; 3 pass there; 0 not judged; 1 marked characterization" in p.stdout
     assert "characterization: tests/test_new.py::test_marked -- offset was already right; this pins it" in p.stdout
 
 
@@ -124,10 +141,14 @@ def test_passes_once_every_new_test_bites_or_says_why(repo):
     text = new.read_text(encoding="utf-8")
     text = text.replace("def test_vacuous():\n    assert offset(1) == 2", "def test_vacuous():\n    assert scale(1) == 3")
     text = text.replace("@pytest.mark.characterization\n", '@pytest.mark.characterization("pins offset")\n')
+    text = text.replace("assert offset(x) == want", "assert scale(x) == want")
     new.write_text(text, encoding="utf-8")  # left uncommitted: the working tree is what gets judged
+    renamed = repo / "tests" / "test_renamed.py"
+    renamed.write_text(renamed.read_text(encoding="utf-8").replace("assert offset(0) == 1",
+                                                                   "assert scale(1) == 3"), encoding="utf-8")
     p = _run(repo)
     assert p.returncode == 0, p.stdout + p.stderr
-    assert "4 of 4 judged test(s) fail on the base; 0 pass there; 0 not judged; 2 marked characterization" in p.stdout
+    assert "6 of 6 judged test(s) fail on the base; 0 pass there; 0 not judged; 2 marked characterization" in p.stdout
 
 
 def test_sees_a_test_file_that_is_not_committed_yet(repo):

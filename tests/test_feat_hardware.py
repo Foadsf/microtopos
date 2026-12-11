@@ -406,6 +406,34 @@ def test_grbl_move_waits_for_idle_and_nowait_reports_run():
     assert fake.mpos[0] == pytest.approx(2.0)
 
 
+class _NeverWcoGrbl(FakeGrbl):
+    """A controller that never sends WCO. While it reports MPos, `connect()` succeeds without one; once it is
+    switched to WPos reporting, the driver has no offset to apply and the old `pose()` would wait through 40
+    status round-trips under the serial lock before raising."""
+
+    def _status_report(self):
+        raw = super()._status_report()
+        fields = [f for f in raw.decode().strip().strip("<>").split("|") if not f.startswith("WCO:")]
+        return ("<" + "|".join(fields) + ">\r\n").encode()
+
+
+def test_grbl_pose_returns_the_last_confirmed_pose_when_wco_never_arrives():
+    """AP-9: pose() makes at most one status poll and returns the last confirmed pose when the controller
+    reports WPos without WCO, instead of holding the serial lock across 40 polls and then raising."""
+    fake = _NeverWcoGrbl(report="MPos")
+    drv = _grbl(fake)
+    drv.connect()
+    assert drv.pose() == StagePose(0.0, 0.0, 0.0, False, True)  # the pose connect() confirmed
+    fake.report = "WPos"  # the controller stops reporting MPos (e.g. $10 changed) and never sends WCO
+    polls_before = fake.written.count("?")
+    t0 = time.perf_counter()
+    pose = drv.pose()
+    took = time.perf_counter() - t0
+    assert pose == StagePose(0.0, 0.0, 0.0, False, True)  # the last confirmed pose, not a made-up one
+    assert fake.written.count("?") - polls_before == 1  # exactly one status poll, not _WCO_POLLS
+    assert took < 1.0
+
+
 def test_grbl_pose_is_answered_while_another_thread_waits_for_a_move():
     """The camera thread reads the stage for every frame it publishes: a waiting move must not keep the port for
     its whole duration, or the live view freezes until the stage arrives."""

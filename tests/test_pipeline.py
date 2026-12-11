@@ -328,14 +328,17 @@ def test_session_validation_rejects_inconsistent_files(tmp_path):
         export.load_session(tmp_path / "s.npz")
 
 
+@pytest.mark.characterization("the mask/provenance assertions were already right on main; the stems changed "
+                              "only because export_height now refuses to overwrite another export's derived files")
 def test_height_export_writes_mask_and_provenance(tmp_path):
     h = _result()["height"]
     for fmt in ("gsf", "tif", "stl"):
-        paths = export.export_height(tmp_path / f"h.{fmt}", fmt, h, 0.6, "frames", {"objective": "10x"})
+        # one stem per format: export_height refuses to overwrite another export's mask/provenance (AP-2)
+        paths = export.export_height(tmp_path / f"h_{fmt}.{fmt}", fmt, h, 0.6, "frames", {"objective": "10x"})
         assert all(p.exists() for p in paths)
-        info = json.loads((tmp_path / "h.json").read_text())
+        info = json.loads((tmp_path / f"h_{fmt}.json").read_text())
         assert info["format"] == fmt and info["z_unit"] == "frames" and "invalid_pixels" in info
-    mask = cv2.imread(str(tmp_path / "h.mask.png"), cv2.IMREAD_GRAYSCALE)
+    mask = cv2.imread(str(tmp_path / "h_stl.mask.png"), cv2.IMREAD_GRAYSCALE)
     assert mask[0, 0] == 0 and mask[-1, -1] == 255
 
 

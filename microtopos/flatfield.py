@@ -126,7 +126,8 @@ class FlatEstimator:
         self._frames = 0
         self._travel = 0.0   # sum of |step| over the pairs used, field units (x in widths, y in heights)
         self._steps = np.zeros(3)  # sums of sx^2, sy^2, sx*sy over the pairs used (field units)
-        self._level = 0.0    # sum over accepted frames of the mean valid raw - dark
+        self._level = 0.0    # sum over accepted frames with valid pixels of the mean valid raw - dark
+        self._level_frames = 0  # accepted frames that contributed to _level (frames with no valid pixels do not)
         self._pending = np.zeros(2)
         self._prev: tuple[np.ndarray, np.ndarray] | None = None
 
@@ -137,6 +138,7 @@ class FlatEstimator:
         valid = (img < self.saturation) & (sig >= self.black_floor)
         if valid.any():
             self._level += float(np.mean(sig[valid]))
+            self._level_frames += 1
         logv = np.where(valid, np.log(np.maximum(sig, self.black_floor)), 0.0).astype(np.float32)
         gh, gw = self.grid
         frac = cv2.resize(valid.astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA)
@@ -239,7 +241,12 @@ class FlatEstimator:
     def result(self, level: float | None = None) -> dict:
         """Smooth gain field and a flat for RadiometricCorrector. Raises ValueError unless progress() is ready.
 
-        level: flat-minus-dark level written into `flat` (default: mean raw - dark over the accepted frames).
+        Also raises ValueError (not LinAlgError) if the accumulated normal equations are singular despite
+        progress() reporting ready: part of the shading model is then still unobserved.
+
+        level: flat-minus-dark level written into `flat` (default: mean raw - dark over the accepted frames
+        that had valid pixels; a frame with no valid pixels contributes no level, so it cannot bias the mean
+        low).
         RadiometricCorrector divides by flat - dark normalised to its mean, so the level matters only for the
         corrector's clamp of flat - dark at 1 DN.
 
@@ -251,7 +258,11 @@ class FlatEstimator:
         p = self.progress()
         if not p["ready"]:
             raise ValueError("estimated flat field not ready: " + "; ".join(p["missing"]))
-        coef = np.linalg.solve(self._N, self._b)
+        try:
+            coef = np.linalg.solve(self._N, self._b)
+        except np.linalg.LinAlgError:
+            raise ValueError("estimated flat field not ready: the accumulated motion leaves part of the "
+                             "shading model unobserved (singular normal equations)") from None
         ssr = self._rr - 2.0 * float(coef @ self._b) + float(coef @ self._N @ coef)
         residual_rms = math.sqrt(max(ssr, 0.0) / self._nobs)
         bsr = self._Sbb - 2.0 * float(coef @ self._Smb) + float(coef @ self._Smm @ coef)
@@ -264,7 +275,8 @@ class FlatEstimator:
             log_gain += c * np.outer(y**j, x**i)  # separable evaluation: memory h*w, not h*w*terms
         gain = np.exp(log_gain - log_gain.max())
         gain = (gain / gain.mean()).astype(np.float32)
-        lvl = float(level) if level is not None else self._level / self._frames
+        lvl = float(level) if level is not None else (self._level / self._level_frames
+                                                      if self._level_frames else 0.0)
         dark = self.dark if self.dark is not None else np.zeros(self.shape, np.float32)
         return {"flat": (dark + gain * lvl).astype(np.float32), "gain": gain, "residual_rms": residual_rms,
                 "brightness_rms": brightness_rms, "frames_used": self._frames, "pairs": self._pairs, "travel": self._travel, "isotropy": p["isotropy"]}

@@ -11,6 +11,12 @@ Every command runs on the GUI thread between events and returns at once: nothing
 a recording (poll "status" for that), and nothing opens a modal dialog (Set Z and export take their values as
 arguments). There is no command that evaluates code. Each request and its outcome is logged (microtopos.logs).
 
+Trust model: the socket is only openable by the same user (QLocalServer.UserAccessOption, runtime dir mode 0700),
+and any process running as that user is fully trusted: it can press any button, change calibration and export
+files. There is no per-window token (a same-user attacker is out of scope for this socket); what the socket does
+refuse is overwriting: `screenshot` and `export` never replace an existing file, including the mask and provenance
+files an export writes beside the height map.
+
 The socket path is written to `<runtime dir>/MicroTopos/control-<pid>` and the newest to `.../control-latest`, so a
 client finds the window without being told its pid (microtopos.ctl).
 """
@@ -348,10 +354,13 @@ class ControlServer(QObject):
         p = Path(path).expanduser().absolute()
         if p.exists():
             return False, f"{p} exists; pick a new name"
+        for derived in (p.with_suffix(".mask.png"), p.with_suffix(".json")):
+            if derived.exists():
+                return False, f"{derived} exists; pick a new name"
         if not p.parent.is_dir():
             return False, f"folder {p.parent} does not exist"
         title, what, invalid = kinds[fmt]
-        paths = self.w._export(fmt, title, p.name, "", what, invalid, path=str(p))
+        paths = self.w._export(fmt, title, p.name, "", what, invalid, path=str(p), overwrite=False)
         if not paths:
             return False, "nothing written (no result selected, or the write failed: see recent_messages)"
         return {"written": [str(x) for x in paths]}
@@ -372,6 +381,8 @@ class ControlServer(QObject):
     def cmd_screenshot(self, path: str):
         """Render the window itself to a PNG (no desktop capture, works on any display)."""
         p = Path(path).expanduser().absolute()
+        if p.exists():
+            return False, f"{p} exists; pick a new name"
         if not p.parent.is_dir():
             return False, f"folder {p.parent} does not exist"
         if not self.w.grab().save(str(p)):

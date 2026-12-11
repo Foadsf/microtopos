@@ -978,7 +978,11 @@ class Mosaic:
                 moved = True
         if moved:
             self._solve_offsets()
-        self._shift_tracker(dxc, dyc)
+        # The tracker follows the reference keyframe, so it moves by what that keyframe actually moved: when
+        # its solved correction is below the 0.5 px threshold the keyframe stays put and the tracker must
+        # stay put too (shifting it by the full correction would leave it up to 0.5 px out of register).
+        if math.hypot(dxc, dyc) > 0.5:
+            self._shift_tracker(dxc, dyc)
 
     def _shift_tracker(self, dx: float, dy: float) -> None:
         """The graph moved under the camera (relaxation): move every position the tracker holds by the same amount

@@ -170,6 +170,10 @@ class _GarbledStatus(ValueError):
     pass
 
 
+class _WcoMissing(StageError):
+    """A status report carried WPos but no WCO (yet): the machine position is unknown, not wrong."""
+
+
 _ERROR_RE = re.compile(r"^error:\s*(\d+)")
 _REPORT_INCHES_RE = re.compile(r"^\$13\s*=\s*(\d+)")
 MM_PER_INCH = 25.4
@@ -361,9 +365,12 @@ class GrblStageDriver(StageDriver):
                 raise StageError(f"no status report within {self.timeout:g} s")
         raise StageError(f"garbled status report ({last})")
 
-    def _machine_status(self) -> tuple[str, tuple]:
-        """(machine state without its sub-state, machine position in mm), from MPos, or from WPos + WCO."""
-        for _ in range(self._WCO_POLLS):
+    def _machine_status(self, polls: int | None = None) -> tuple[str, tuple]:
+        """(machine state without its sub-state, machine position in mm), from MPos, or from WPos + WCO.
+
+        `polls`: how many status reports to wait for WCO (default `_WCO_POLLS`); a single poll is enough for
+        `pose()`, which is called once per published frame and must not stall behind the WCO wait."""
+        for _ in range(self._WCO_POLLS if polls is None else polls):
             state, mpos, wpos, wco = self._status()
             k = self._report_mm
             mpos, wpos, wco = (None if v is None else tuple(c * k for c in v) for v in (mpos, wpos, wco))
@@ -379,22 +386,27 @@ class GrblStageDriver(StageDriver):
             if wpos is None:
                 raise StageError("status report carries neither MPos nor WPos (check $10)")
             time.sleep(0.01)  # WPos without WCO yet: the next report includes it
-        raise StageError("controller reports WPos but never sent WCO; set $10=1 to report MPos")
+        raise _WcoMissing("controller reports WPos but never sent WCO; set $10=1 to report MPos")
 
-    def _pose_locked(self) -> StagePose:
-        return self._pose_and_state_locked()[0]
+    def _pose_locked(self, polls: int | None = None) -> StagePose:
+        return self._pose_and_state_locked(polls)[0]
 
-    def _pose_and_state_locked(self) -> tuple[StagePose, str]:
-        state, m = self._machine_status()
+    def _pose_and_state_locked(self, polls: int | None = None) -> tuple[StagePose, str]:
+        state, m = self._machine_status(polls)
         o = self._origin_mm
         # anything but Idle is busy: a suspended move (Hold, Door) has not arrived either
         return StagePose(*(self._to_um(m[i] - o[i]) for i in range(3)), state != "Idle", True), state
 
     def pose(self) -> StagePose:
+        """One status poll at most. `pose()` is called once per published frame, so waiting for WCO here (up to
+        `_WCO_POLLS` round-trips under the serial lock) would stall the camera thread and `move_to()`'s own
+        polling. When the single poll reports WPos without WCO, `_WcoMissing` (a `StageError`) is raised so the
+        caller leaves the frame unlabelled rather than attaching a stale pose. Verified against a simulated
+        controller only."""
         with self._lock:
             if self._ser is None:
                 return StagePose()
-            return self._pose_locked()
+            return self._pose_locked(polls=1)
 
     def move_to(self, x_um: float | None = None, y_um: float | None = None, z_um: float | None = None,
                 wait: bool = True) -> StagePose:

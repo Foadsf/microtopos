@@ -81,7 +81,9 @@ def level_three_points(z: np.ndarray, pts_xy_px: list[tuple[float, float]], radi
     outliers; the sample is the mean height of the remaining pixels, placed at their centroid. The mean of any
     set of points on a plane lies on that plane at their centroid, so an exact plane is removed exactly even
     when a patch is clipped by the image edge or holed by invalid pixels (the clicked position is not where a
-    clipped patch's height belongs).
+    clipped patch's height belongs). Points that are (nearly) collinear are refused: the triangle's shortest
+    altitude must be at least 10 % of the field extent along the altitude normal, otherwise height noise is
+    amplified into the levelled plane by more than ~10x across the field.
     """
     if len(pts_xy_px) != 3:
         raise ValueError("3-point levelling requires exactly 3 points")
@@ -101,8 +103,30 @@ def level_three_points(z: np.ndarray, pts_xy_px: list[tuple[float, float]], radi
         samples.append((float(np.mean(px[keep])) + x0, float(np.mean(py[keep])) + y0, float(np.mean(v[keep]))))
     A = np.array([[1.0, p[0], p[1]] for p in samples], np.float64)
     b = np.array([p[2] for p in samples], np.float64)
-    if abs(np.linalg.det(A)) < 1e-9:
-        raise ValueError("the 3 points are collinear")
+    # Scale-relative collinearity: the determinant is twice the triangle area in px^2, so an absolute
+    # threshold only catches (near-)exact collinearity. What matters is the triangle's shortest altitude
+    # against the field it has to level: height noise at the points becomes slope noise of about
+    # noise / altitude per px, so across the field extent E along the thin direction the levelled plane
+    # is wrong by about noise * E / altitude. Refuse when that amplification exceeds 10x, i.e. the
+    # altitude is under 10 % of the field extent along the altitude normal (for points spanning 2000 px
+    # in x but 1 px in y on a square field the altitude is ~0.5 px against a ~2000 px extent: ~2000x).
+    xy = np.array([(p[0], p[1]) for p in samples], np.float64)
+    pairs = ((0, 1), (1, 2), (2, 0))
+    sides = [float(np.hypot(*(xy[i] - xy[j]))) for i, j in pairs]
+    k = int(np.argmax(sides))
+    longest = sides[k]
+    if longest == 0:
+        raise ValueError("the 3 points are collinear (all three coincide); spread them into a triangle")
+    altitude = abs(np.linalg.det(A)) / longest
+    side = xy[pairs[k][1]] - xy[pairs[k][0]]
+    normal = np.array([-side[1], side[0]]) / longest
+    corners = np.array([[0.0, 0.0], [float(w), 0.0], [0.0, float(h)], [float(w), float(h)]])
+    extent = float((corners @ normal).max() - (corners @ normal).min())
+    if altitude < 0.10 * extent:
+        raise ValueError(f"the 3 points are nearly collinear (triangle altitude {altitude:.3g} px against "
+                         f"a {extent:.3g} px field extent: height noise would be amplified "
+                         f"~{extent / max(altitude, 1e-12):.3g}x into the levelled plane); spread them "
+                         "into a triangle, not along a line")
     c0, cx, cy = np.linalg.solve(A, b)
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     plane = c0 + cx * xx + cy * yy
@@ -296,7 +320,11 @@ def profile_parameters(prof: np.ndarray, step_um: float, lam_s_um: float = 0.0, 
     `n_sections` report what was used. Rz is the ISO 21920-2 mean of the section maximum heights (peak-to-valley
     within each λc section). Rp and Rv are the highest peak and the deepest valley within the whole evaluation
     length (not averaged over sections), so Rz <= Rp + Rv. Heights are taken from the mean of the evaluated
-    samples. Returns {} if the L-filter is applied but no whole section fits.
+    samples. Returns {} if the L-filter is applied but no whole section fits. Rz is withheld (absent, with
+    `n_sections_used` reporting how many sections had at least 2 valid samples) when any λc section has fewer
+    than 2 valid samples. Rsk and Rku are withheld when Rq is at or below the numerical noise floor of
+    the stored heights (height_noise_floor): skewness and kurtosis are undefined at zero variance, and a
+    flat profile must not report Rku = 0.0 (Gaussian kurtosis is 3) or the moments of levelling noise.
 
     Without an L-filter (λc off or below MIN_CUTOFF_PX) nothing is discarded and Rz is the mean peak-to-valley
     of up to 5 equal parts of the profile; those values are primary-profile values under R names.
@@ -337,11 +365,19 @@ def profile_parameters(prof: np.ndarray, step_um: float, lam_s_um: float = 0.0, 
     rv = rv - rv.mean()
     pv = pv - pv.mean()
     rq = float(np.sqrt(np.mean(rv * rv)))
+    rz = None
+    n_sections_used = None
     if rsec is not None:  # ISO 21920-2 Rz: mean peak-to-valley height of the λc sections
         chunks = [rv[rsec == k] for k in range(n_sc)]
+        # A section with 0 valid samples would silently drop out of the mean while n_sections still reports
+        # the full count, and a 1-sample section contributes a 0.0 range that drags Rz down: Rz is withheld
+        # unless every section has at least 2 valid samples.
+        n_sections_used = sum(1 for c in chunks if c.size >= 2)
+        if n_sections_used == n_sc:
+            rz = float(np.mean([c.max() - c.min() for c in chunks]))
     else:  # no L-filter, so no section length: up to 5 equal parts
         chunks = np.array_split(rv, min(5, max(1, rv.size // 8)))
-    rz = float(np.mean([c.max() - c.min() for c in chunks if c.size]))
+        rz = float(np.mean([c.max() - c.min() for c in chunks if c.size]))
     out = {
         "lambda_s_applied_um": lam_s_done,  # 0.0 = that filter was not applied (off, or below MIN_CUTOFF_PX)
         "lambda_c_applied_um": lam_c_done,
@@ -355,12 +391,19 @@ def profile_parameters(prof: np.ndarray, step_um: float, lam_s_um: float = 0.0, 
         "Rq": rq,
         "Rp": float(rv.max()),
         "Rv": float(-rv.min()),
-        "Rz": rz,
-        "Rsk": float(np.mean(rv**3) / rq**3) if rq > 0 else 0.0,
-        "Rku": float(np.mean(rv**4) / rq**4) if rq > 0 else 0.0,
     }
+    if rz is not None:
+        out["Rz"] = rz
+    # Rsk/Rku are undefined at zero variance (Gaussian kurtosis is 3, not 0): withhold them when the
+    # roughness is at or below the numerical noise floor of the stored heights (height_noise_floor:
+    # line levelling a constant profile leaves ~1e-15 of float64 rounding noise, whose kurtosis is
+    # meaningless), rather than reporting 0.0 or noise moments as values.
+    if rq > height_noise_floor(prof):
+        out["Rsk"] = float(np.mean(rv**3) / rq**3)
+        out["Rku"] = float(np.mean(rv**4) / rq**4)
     if rsec is not None:
         out["n_sections"] = n_sc
+        out["n_sections_used"] = n_sections_used
         out["evaluation_length_um"] = n_sc * lam_c_done
     wv = wav_eval[np.isfinite(wav_eval)].astype(np.float64)
     if wv.size >= 4:
@@ -417,16 +460,26 @@ def developed_area_ratio(s: np.ndarray, d: float) -> float | None:
     return float((np.mean(area) / d2 - 1.0) * 100.0)
 
 
-def height_parameters(s: np.ndarray, um_per_px: float) -> dict:
+def height_parameters(s: np.ndarray, um_per_px: float, noise_floor: float | None = None) -> dict:
+    """Height parameters Sa/Sq/Sp/Sv/Sz/Ssk/Sku/Sdq/Sdr. Ssk/Sku are withheld when Sq is at or below
+    `noise_floor` (default: height_noise_floor of `s` itself): they are undefined at zero variance, and
+    form removal of a flat surface leaves rounding noise whose moments are meaningless. Pass the floor
+    of the heights BEFORE form removal when it is known (analyze() does) — the floor of the
+    form-removed surface alone underestimates it, since form removal also removed the offset the
+    heights were rounded at."""
     v = s[np.isfinite(s)].astype(np.float64)
     if v.size < 16:
         return {}
     v = v - v.mean()
     sq = float(np.sqrt(np.mean(v * v)))
     out = {"Sa": float(np.mean(np.abs(v))), "Sq": sq, "Sp": float(v.max()), "Sv": float(-v.min()),
-           "Sz": float(v.max() - v.min()),
-           "Ssk": float(np.mean(v**3) / sq**3) if sq > 0 else float("nan"),
-           "Sku": float(np.mean(v**4) / sq**4) if sq > 0 else float("nan")}
+           "Sz": float(v.max() - v.min())}
+    # Ssk/Sku are undefined at zero variance: withhold them on a flat surface, as Sdq/Sdr are withheld
+    # when they cannot be computed, rather than reporting NaN as a value.
+    floor = height_noise_floor(s) if noise_floor is None else noise_floor
+    if sq > floor:
+        out["Ssk"] = float(np.mean(v**3) / sq**3)
+        out["Sku"] = float(np.mean(v**4) / sq**4)
     sdq = root_mean_square_gradient(s, um_per_px)
     if sdq is not None:
         out["Sdq"] = sdq
@@ -624,9 +677,11 @@ def feature_parameters(s: np.ndarray, um_per_px: float, _peaks: np.ndarray | Non
     whose dynamic is at least 5 % of Sz (Wolf pruning, the ISO 25178-2 default).
     Spd  density of significant peaks, per mm² of valid area (scales as 1 / pixel size²).
     Spc  arithmetic mean of the principal curvatures at the significant peaks, 1/µm when z is in µm.
-    S5p  mean height of the five highest significant peaks above the mean plane (height unit).
-    S5v  mean depth of the five deepest significant pits below the mean plane (height unit).
-    S10z = S5p + S5v.
+    S5p  mean height of the five highest significant peaks above the mean plane (height unit). Withheld
+    unless at least five significant peaks are present: the mean of fewer peaks is not S5p.
+    S5v  mean depth of the five deepest significant pits below the mean plane (height unit). Withheld
+    unless at least five significant pits are present.
+    S10z = S5p + S5v. Withheld unless both S5p and S5v are present.
     Peaks and pits on the 1-px border or next to invalid pixels are not used. Sds and Ssc: see summit_parameters.
     A surface whose Sz does not exceed `noise_floor` (height_noise_floor; default from `s`) has no peaks.
     Costs about 1.5 s per megapixel (two h-maxima reconstructions), so analyze() leaves it to feature_set().
@@ -648,10 +703,11 @@ def feature_parameters(s: np.ndarray, um_per_px: float, _peaks: np.ndarray | Non
     if len(pos):
         curv = _mean_curvature(z, um_per_px)
         out["Spc_per_um"] = float(np.mean(curv[pos[:, 0] - 1, pos[:, 1] - 1]))
+    if len(pos) >= 5:
         out["S5p"] = float(np.mean(np.sort(z[pos[:, 0], pos[:, 1]])[-5:]))
     zv = np.where(valid, z, fin.max())
     pit_pos = _peak_positions(h_maxima(-zv, WOLF_PRUNE * float(fin.max() - fin.min())), -zv, win_valid)
-    if len(pit_pos):
+    if len(pit_pos) >= 5:
         out["S5v"] = float(np.mean(np.sort(-z[pit_pos[:, 0], pit_pos[:, 1]])[-5:]))
     if "S5p" in out and "S5v" in out:
         out["S10z"] = out["S5p"] + out["S5v"]
@@ -890,13 +946,15 @@ def analyze(height: np.ndarray, edf: np.ndarray, um_per_px: float, z_unit: str, 
         for g in ("height", "functional", "spatial", "spectral", "Sdr", "feature"):
             elig[g] = reason
     else:
-        hp = height_parameters(s, um_per_px)
+        # The noise floor of the heights BEFORE form removal: height_parameters needs it to know when
+        # Sq is only form-removal rounding noise (a flat surface) and Ssk/Sku must be withheld.
+        floor = height_noise_floor(height)
+        hp = height_parameters(s, um_per_px, noise_floor=floor)
         res.update(hp)
         elig["height"] = "ok" if hp else "too few valid pixels"
         fp = functional_parameters(s)
         res.update(fp)
         elig["functional"] = "ok" if fp else "too few valid pixels (needs 200)"
-        floor = height_noise_floor(height)
         feat = (feature_set(s, um_per_px, z_unit, noise_floor=floor) if features
                 else summit_parameters(s, um_per_px, noise_floor=floor))
         res.update(feat)
@@ -930,8 +988,11 @@ def analyze(height: np.ndarray, edf: np.ndarray, um_per_px: float, z_unit: str, 
     elig["texture"] = "image-based (all-in-focus image, not heights)"
     elig["grains"] = "image-based watershed of the all-in-focus image; topographic 3D regions also reported"
     res["eligibility"] = elig
-    res["filter_notes"] = ([default_note] if default_note else []) + [n for n in notes if "filter" in n]
-    res["warnings"] += [n for n in notes if "filter" in n]
+    # Filter notes and warnings are built from the same list: the default-S-filter note is a warning too,
+    # so a consumer reading only warnings still learns the S-filter was not applied.
+    filter_notes = ([default_note] if default_note else []) + [n for n in notes if "filter" in n]
+    res["filter_notes"] = filter_notes
+    res["warnings"] += filter_notes
     res.update(glcm_features(edf))
     res.update(grains(edf, um_per_px))
     return res

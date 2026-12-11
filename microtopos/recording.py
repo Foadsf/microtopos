@@ -135,11 +135,19 @@ class RecordingWriter:
         os.replace(tmp, self.folder / MANIFEST)
 
     def close(self) -> int:
-        """Finalise the manifest (also after an error). Returns the number of frames saved."""
+        """Finalise the manifest (also after an error). Returns the number of frames saved.
+
+        A failure of the final manifest write (disk full, permissions) is recorded as `self.error` with
+        `complete=False` instead of propagating: callers (`CameraSource.stop_recording`, `record.main`) treat
+        the recording as failed rather than crashing out of a stop/finally block."""
         with self._lock:
             if not self.closed:
                 self.meta["complete"] = self.error is None
-                self._write_manifest()
+                try:
+                    self._write_manifest()
+                except OSError as e:
+                    self.error = f"could not write the final manifest: {e}"
+                    self.meta["complete"] = False
                 self.closed = True
             return self.n
 
@@ -163,18 +171,40 @@ def load_manifest(folder: Path | str) -> Manifest:
     if not mpath.exists():
         raise FileNotFoundError(f"{mpath} not found: not a MicroTopos recording")
     meta = json.loads(mpath.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"{mpath} is not a manifest object")  # noqa: TRY004 - the manifest contract is ValueError
     warnings: list[str] = []
     if "frames" in meta:
         entries = meta["frames"]
+        if not isinstance(entries, list):
+            raise ValueError(f"{mpath}: 'frames' is not a list")
+        folder_res = folder.resolve()
         files, stamps, seqs = [], [], []
         for e in entries:
-            p = folder / e["file"]
+            if not isinstance(e, dict):
+                raise ValueError(f"{mpath}: manifest entry {e!r} is not an object")  # noqa: TRY004 - as above
+            name = e.get("file")
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"{mpath}: manifest entry {e!r} has no file name")
+            p = (folder / name).resolve()
+            if not p.is_relative_to(folder_res):
+                raise ValueError(f"{mpath}: frame file {name!r} escapes the recording folder")
+            if p.suffix.lower() not in (".jpg", ".png"):
+                raise ValueError(f"{mpath}: frame file {name!r} is not a .jpg/.png frame")
+            try:
+                t = float(e["t"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"{mpath}: manifest entry {e!r} has no numeric 't'") from exc
+            try:
+                seq = int(e.get("seq", len(seqs)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{mpath}: manifest entry {e!r} has no integer 'seq'") from exc
             if not p.exists():
-                warnings.append(f"missing frame file {e['file']}")
+                warnings.append(f"missing frame file {name}")
                 continue
             files.append(p)
-            stamps.append(float(e["t"]))
-            seqs.append(int(e.get("seq", len(seqs))))
+            stamps.append(t)
+            seqs.append(seq)
         mode = meta.get("mode") or "mjpeg-raw"
         if not meta.get("complete", False):
             warnings.append("the recording was not closed cleanly (camera disconnect or crash); frames up to the "
@@ -185,7 +215,10 @@ def load_manifest(folder: Path | str) -> Manifest:
             warnings.append(f"{len(extra)} image file(s) in the folder are not in the manifest and are ignored")
     else:  # version 1: timestamps only
         files = sorted(folder.glob("*.jpg"))
-        stamps = [float(t) for t in meta.get("timestamps", [])]
+        try:
+            stamps = [float(t) for t in meta.get("timestamps", [])]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{mpath}: 'timestamps' are not numbers") from exc
         if len(stamps) != len(files):
             warnings.append(f"{len(files)} JPEG files but {len(stamps)} timestamps: using the first "
                             f"{min(len(files), len(stamps))}")

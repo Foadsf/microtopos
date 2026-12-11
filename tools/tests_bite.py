@@ -17,7 +17,15 @@ Limits (stated so nobody reads more into a green result than it holds):
 * A test file that cannot even be imported on the base (it imports a module the branch adds) counts as failing
   on the base for every test in it. That is correct for "the feature did not exist", but it cannot tell a sharp
   test from a vacuous one. Mutation checks and review still decide that.
-* Only the test function's own source is compared. A test whose helper or fixture changed is not re-examined.
+* A test that passes on the base for every non-skipped parameter set is vacuous, even when other sets skip.
+  (A test that skips on the base for every set is still NOT JUDGED: nothing ran to judge.)
+* A renamed test file is judged under its new name (a rename is not a way to smuggle a vacuous test past the
+  gate: `--diff-filter=AMR` with rename detection).
+* Only the test function's own source is compared. A test whose helper or fixture changed is not re-examined:
+  hashing the module's helpers was tried and rejected — it re-judges every test in the module, so one helper
+  edit flags dozens of unchanged tests that pass on the base for reasons unrelated to the change (70 false
+  "passes on the base" errors in one run). A helper change that matters still needs a test whose own source
+  exercises it.
 * A test function with several parameter sets bites if at least one set fails on the base.
 """
 
@@ -145,7 +153,7 @@ def collect_tests(source: str) -> dict[str, tuple[str, str | None]]:
 
 
 def changed_tests(repo: Path, base: str) -> list[Changed]:
-    names = git("diff", "--name-only", "--diff-filter=AM", base, "--", "tests", cwd=repo).split()
+    names = git("diff", "--name-only", "--diff-filter=AMR", "--find-renames", base, "--", "tests", cwd=repo).split()
     names += git("ls-files", "--others", "--exclude-standard", "--", "tests", cwd=repo).split()  # not committed yet
     tests: list[Changed] = []
     for name in sorted({n for n in names if Path(n).name.startswith("test_") and n.endswith(".py")}):
@@ -214,9 +222,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if not t.outcomes:
             unknown.append(t)
-        elif all(o == "passed" for o in t.outcomes):
-            vacuous.append(t)
-        elif all(o in ("passed", "skipped") for o in t.outcomes) and "skipped" in t.outcomes:
+        elif all(o in ("passed", "skipped") for o in t.outcomes) and "passed" in t.outcomes:
+            vacuous.append(t)  # passed on the base for every non-skipped set: a skip elsewhere does not save it
+        elif all(o == "skipped" for o in t.outcomes):
             unknown.append(t)
     for t in tests:
         if t.exempt_reason:

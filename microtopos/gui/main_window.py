@@ -185,6 +185,7 @@ BRACKET_SETTLE_REL = 0.01
 BRACKET_SETTLE_MIN = 6      # ... after at least 6 frames (the MikrOkular overshoots for ~10 frames after a change)
 BRACKET_SETTLE_MAX = 60     # ... or after 60 frames at most
 AE_PRIME_TIMEOUT_S = 10.0  # Set once waits this long for the camera's gain priming (camera.GAIN_PRIME_MAX_FRAMES: 4 s)
+CLOSE_JOB_WAIT_S = 60.0  # close waits this long for a worker that ignores `cancel`, then closes anyway (orphaning it)
 RESPONSE_EXPOSURES, RESPONSE_FRAMES = 8, 3
 HDR_EXPOSURES, HDR_FRAMES = 5, 2
 
@@ -1775,8 +1776,19 @@ class MainWindow(QMainWindow):
         self._cancel_rotation_measure()
         info = self.cmb_source.itemData(idx)
         if self.source is not None:
+            # `stop()` reports False only when the thread is known to be alive; a stop that reports nothing
+            # (an override that returns None, e.g. a source with no thread of its own) counts as stopped
+            if self.source.stop() is False:
+                # the old capture thread is still alive (and may still hold the device): do not start a
+                # replacement on top of it, and restore the combo box so the user can pick again once stopped
+                prev = getattr(self, "_source_idx", None)
+                if prev is not None and 0 <= prev < self.cmb_source.count():
+                    self.cmb_source.blockSignals(True)
+                    self.cmb_source.setCurrentIndex(prev)
+                    self.cmb_source.blockSignals(False)
+                self.notify("The previous source did not stop; not switching sources yet.", "danger")
+                return
             self.engine.set_source(None)
-            self.source.stop()
         if info is None:
             self.sim_source = SimulatorSource(7, self.obj)
             self.source = self.sim_source
@@ -1794,6 +1806,7 @@ class MainWindow(QMainWindow):
             self.sim_source = None
             self.source = CameraSource(info, w, h, 25)
         self.source.start()
+        self._source_idx = idx
         self.engine.set_source(self.source)
         self.coverage_group.hide()
         if isinstance(self.stage_driver, SimulatedStageDriver) and self.stage_driver.sim_source is not self.sim_source:
@@ -3513,9 +3526,14 @@ class MainWindow(QMainWindow):
             return "Too few valid heights along the line for profile values."
         s_txt = f"λs {p['lambda_s_applied_um']:.3g} µm" if p["lambda_s_applied_um"] else "no λs"
         ev = p.get("evaluation_length_um") or length
+        # Rz is withheld when a λc section has too few valid samples (see profile_parameters): say so
+        # instead of crashing on the missing key.
+        rz_txt = (f"Rz {p['Rz']:.4g} {zl}" if "Rz" in p
+                  else f"Rz withheld (only {p.get('n_sections_used', 0)} of {p.get('n_sections', 0)} "
+                       "λc sections have ≥ 2 valid samples)")
         return (f"Roughness over {ev:.1f} µm of {length:.1f} µm measured (ISO 21920 Gaussian filter: {s_txt}, "
                 f"λc {p['lambda_c_applied_um']:.3g} µm [{origin}], line levelled):  "
-                f"Ra {p['Ra']:.4g} {zl}  ·  Rq {p['Rq']:.4g} {zl}  ·  Rz {p['Rz']:.4g} {zl}  ·  "
+                f"Ra {p['Ra']:.4g} {zl}  ·  Rq {p['Rq']:.4g} {zl}  ·  {rz_txt}  ·  "
                 f"Rp {p['Rp']:.4g} {zl}  ·  Rv {p['Rv']:.4g} {zl}")
 
     def _update_3d(self):
@@ -3724,7 +3742,8 @@ class MainWindow(QMainWindow):
         box.setTextFormat(Qt.RichText)
         return box.exec() == QMessageBox.Save
 
-    def _export(self, fmt, title, name, filt, what, invalid, path: str | None = None) -> list | None:
+    def _export(self, fmt, title, name, filt, what, invalid, path: str | None = None,
+                overwrite: bool = True) -> list | None:
         """Export the selected result. With `path` (the control socket) there is no file dialog and no confirmation:
         the caller named the file. Returns the paths written, None when nothing was."""
         if not (self._need_result() and (p := path or self._save_path(title, name, filt))):
@@ -3737,10 +3756,11 @@ class MainWindow(QMainWindow):
         prov["software"] = f"MicroTopos {__version__}"
         try:
             paths = export.export_height(p, fmt, r["sl_surface"], r["um_per_px"], r["z_unit"], prov,
-                                         f"MicroTopos {r['objective']} {r.get('z_status')}")
+                                         f"MicroTopos {r['objective']} {r.get('z_status')}",
+                                         overwrite=overwrite)
             self.notify(f"Saved {paths[0]} (+ mask and provenance)", "success")
             return paths
-        except OSError as e:
+        except (OSError, UnicodeEncodeError, ValueError) as e:
             self.notify(f"Export failed, nothing written: {e}", "danger")
             return None
 
@@ -4264,9 +4284,12 @@ class MainWindow(QMainWindow):
             while j.isRunning():
                 QApplication.processEvents()
                 j.wait(50)
-                if time.perf_counter() - t0 > 60:
-                    print(f"warning: {j.label} did not stop within 60 s", flush=True)
-                    t0 = float("inf")
+                if time.perf_counter() - t0 > CLOSE_JOB_WAIT_S:
+                    # a worker that ignores `cancel` (stuck serial/OpenCV call) must not hang the close forever:
+                    # log it as orphaned and proceed to stop the engine/source below
+                    print(f"warning: {j.label} did not stop within {CLOSE_JOB_WAIT_S:.0f} s; closing anyway",
+                          flush=True)
+                    break
         if isinstance(self.source, CameraSource) and getattr(self.source, "recording", False):
             self.source.stop_recording()
         self.engine.stop()

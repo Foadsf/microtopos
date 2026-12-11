@@ -572,6 +572,16 @@ def rescale_heights(result: dict, factor: float, new_unit: str, settings: ZSetti
         out["z_first"], out["z_last"] = min(a, b), max(a, b)
     if isinstance(result.get("fwhm_z"), (int, float)) and np.isfinite(result["fwhm_z"]):
         out["fwhm_z"] = float(result["fwhm_z"]) * abs(factor)
+    # The scale/direction provenance describes the new sweep, not the old one: a negative factor flips the
+    # stated direction, and the µm-per-frame / µm-per-step scales grow with |factor|. `z_orientation` needs
+    # no change: a stated direction stays stated (only its sign flips), an unknown/known one stays that way.
+    # `dof_ruler_um_per_frame` is deliberately untouched: its numerator and denominator scale together.
+    if isinstance(result.get("z_um_per_frame_used"), (int, float)):
+        out["z_um_per_frame_used"] = float(result["z_um_per_frame_used"]) * abs(factor)
+    if isinstance(result.get("z_step_um"), (int, float)):
+        out["z_step_um"] = float(result["z_step_um"]) * abs(factor)
+    if factor < 0 and result.get("z_sign") is not None:
+        out["z_sign"] = -result["z_sign"]
     rep_cleared = any(k in out for k in ("sigma_inst", "repeat_offset", "repeat_overlap", "sigma_inst_lt_Sq_over_10"))
     for k in ("sigma_inst", "repeat_offset", "repeat_overlap", "sigma_inst_lt_Sq_over_10"):
         out.pop(k, None)

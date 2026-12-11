@@ -375,6 +375,10 @@ def register_sweep(frames: list[np.ndarray], ref: int | None = None, factor: int
     Returns warps W_k (reference coords -> frame k coords) and the pair results (pair k = frames k, k+1).
     """
     n = len(frames)
+    if n == 0:
+        raise ValueError("empty sweep")
+    if any(fr.shape != frames[0].shape for fr in frames):
+        raise ValueError("frames of a sweep must all have the same size")
     ref = n // 2 if ref is None else ref
     done = [0]
 

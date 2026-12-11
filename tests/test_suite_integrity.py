@@ -120,15 +120,42 @@ def unchecked_tests(mods: dict[str, ast.Module]) -> list[str]:
                   for f in fs if f.startswith("test") and (m, f) not in checking)
 
 
+def _import_aliases(tree: ast.Module) -> dict[str, str]:
+    """Local name -> the pytest/unittest name it stands for: `import pytest as pt` gives `pt -> pytest`,
+    `from pytest import mark` gives `mark -> pytest.mark`. Without this, an aliased skip is invisible."""
+    aliases: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name in ("pytest", "unittest"):
+                    aliases[a.asname or a.name] = a.name
+                elif a.name.startswith(("pytest.", "unittest.")):
+                    aliases[a.asname or a.name.rsplit(".", 1)[-1]] = a.name
+        elif isinstance(n, ast.ImportFrom) and n.module in ("pytest", "unittest"):
+            for a in n.names:
+                aliases[a.asname or a.name] = f"{n.module}.{a.name}"
+    return aliases
+
+
+def _resolved_dotted(node: ast.AST, aliases: dict[str, str]) -> str:
+    """`_dotted` with the leading name resolved through the module's import aliases (`pt.skip` -> `pytest.skip`)."""
+    dotted = _dotted(node)
+    head, _, tail = dotted.partition(".")
+    if head in aliases:
+        return aliases[head] + (f".{tail}" if tail else "")
+    return dotted
+
+
 def skip_sites(mods: dict[str, ast.Module]) -> list[str]:
     """Places outside conftest.py where a test can take itself out of the run."""
     out = set()
     for m, tree in mods.items():
         if m == "conftest":
             continue
+        aliases = _import_aliases(tree)
         for n in ast.walk(tree):
-            if isinstance(n, ast.Attribute) and _dotted(n) in SKIP_NAMES:
-                out.add((m, n.lineno, _dotted(n)))
+            if isinstance(n, ast.Attribute) and _resolved_dotted(n, aliases) in SKIP_NAMES:
+                out.add((m, n.lineno, _resolved_dotted(n, aliases)))
             elif isinstance(n, ast.ImportFrom) and n.module in ("pytest", "unittest"):
                 out |= {(m, n.lineno, f"from {n.module} import {a.name}") for a in n.names
                         if f"{n.module}.{a.name}" in SKIP_NAMES}
@@ -211,12 +238,17 @@ def test_the_rules_catch_what_they_are_for():
             "def test_two():\n    pytest.skip('diverges')\n"
             "def test_three():\n    pytest.xfail('later')\n"
             "P = [pytest.param(1, marks=pytest.mark.skip)]\n"
+            "import pytest as pt\nfrom pytest import mark\nimport unittest as ut\n"
+            "def test_alias():\n    pt.skip('aliased')\n"
+            "def test_mark_alias():\n    mark.skipif(True, reason='r')\n"
+            "def test_ut_alias():\n    ut.skip('nope')\n"
         ),
     )
     assert skip_sites(mods) == [
         "test_b.py:2: from pytest import importorskip", "test_b.py:3: pytest.importorskip",
         "test_b.py:4: pytest.mark.skipif", "test_b.py:8: pytest.skip", "test_b.py:10: pytest.xfail",
-        "test_b.py:11: pytest.mark.skip",
+        "test_b.py:11: pytest.mark.skip", "test_b.py:16: pytest.skip", "test_b.py:18: pytest.mark.skipif",
+        "test_b.py:20: unittest.skip",
     ]  # the conftest helper's own pytest.skip is not listed
 
     mods = _mods(test_c=(

@@ -265,16 +265,41 @@ def benchmark(w: int = 960, h: int = 540, reps: int = 20, window: int = 9, psf: 
     return res
 
 
+def _size(text: str) -> tuple[int, int]:
+    """`--size WIDTHxHEIGHT`: a malformed size is a usage error (exit 2), not a bare ValueError traceback."""
+    parts = text.lower().split("x")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"--size must be WIDTHxHEIGHT, not {text!r}")
+    try:
+        w, h = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"--size must be WIDTHxHEIGHT, not {text!r}") from exc
+    if w <= 0 or h <= 0:
+        raise argparse.ArgumentTypeError(f"--size dimensions must be positive, not {text!r}")
+    return w, h
+
+
+def _reps(text: str) -> int:
+    """`--reps N`: at least 1 (0 or negative would take the median of an empty list)."""
+    try:
+        n = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"--reps must be an integer, not {text!r}") from exc
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"--reps must be at least 1, not {text!r}")
+    return n
+
+
 def main(argv=None):
     from . import safe_console
 
     safe_console()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--size", default="960x540")
-    ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--size", default=(960, 540), type=_size)
+    ap.add_argument("--reps", type=_reps, default=20)
     ap.add_argument("--json", metavar="FILE")
     a = ap.parse_args(argv)
-    w, h = (int(v) for v in a.size.lower().split("x"))
+    w, h = a.size
     r = benchmark(w, h, a.reps)
     print(json.dumps(r, indent=1))
     if a.json:

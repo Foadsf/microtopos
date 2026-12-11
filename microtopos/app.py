@@ -55,10 +55,12 @@ def main():
         from .selftest import main as selftest_main
 
         selftest_main(args.selftest)
-    if args.batch is not None:
+        return  # both selftest and batch exit themselves (SystemExit), but a future main that returns normally
+    if args.batch is not None:  # must not fall through to the GUI: the help text promises "and exit"
         from .batch import main as batch_main
 
         batch_main(args.batch)
+        return
     if args.bench is not None:
         from .backend import main as bench_main
 

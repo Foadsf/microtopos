@@ -84,17 +84,22 @@ def drizzle(frames: list[np.ndarray], shifts: list[tuple[float, float]], scale: 
 
 
 def richardson_lucy(obs: np.ndarray, sigma_px: float, noise_sigma: float, max_iter: int = 30) -> tuple[np.ndarray, int]:
-    """Gaussian-PSF Richardson-Lucy, stopped when the residual RMS reaches the noise level (discrepancy)."""
+    """Gaussian-PSF Richardson-Lucy, stopped when the residual RMS reaches the noise level (discrepancy).
+
+    Returns (image, updates): `updates` counts the Richardson-Lucy updates actually applied, so an image
+    already at the noise level reports 0, not 1.
+    """
     b = np.maximum(obs.astype(np.float32), 1e-3)
     x = b.copy()
-    it = 0
+    updates = 0
     for it in range(1, max_iter + 1):
         conv = cv2.GaussianBlur(x, (0, 0), sigma_px)
         rms = float(np.sqrt(np.mean((conv - b) ** 2)))
         if rms <= noise_sigma:
             break
         x = x * cv2.GaussianBlur(b / np.maximum(conv, 1e-3), (0, 0), sigma_px)
-    return x, it
+        updates += 1
+    return x, updates
 
 
 MIN_SR_FRAMES = 4
@@ -136,6 +141,8 @@ def dwell_superres(frames: list[np.ndarray], psf_sigma_lr: float, scale: int = 2
     gains no detail from a finer grid. psf_source: "nominal" lets a straight edge in the frames refine the PSF
     (fit_edge_psf_sigma); any other value (a measured PSF of this objective) is used as given.
     """
+    if len(frames) == 0:
+        raise ValueError("no frames")
     if oversampling is not None and scale > max_useful_scale(oversampling):
         raise ValueError(f"the camera already samples this objective {oversampling:.2f}x finer than the optics resolve "
                          f"(pixel vs lambda/4NA), so a {scale}x grid adds no detail (useful: "

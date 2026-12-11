@@ -49,21 +49,25 @@ def test_list_does_not_hold_the_lock_across_the_subprocess(monkeypatch, controls
 
 def test_set_continues_after_a_failure_and_reports_what_stuck(monkeypatch, controls):
     """The second control's v4l2-ctl call raises; the first control was applied and the third is still tried,
-    and the read-back reports the first control's value instead of {}."""
+    and the real list() read-back reports the values while preserving the failure in last_error."""
     calls = []
+    list_out = _LIST + "brightness 0x00980900 (int) : min=0 max=100 step=1 default=0 value=7\n"
 
     def fake_run(argv, **k):
         calls.append(argv[-1])
+        if argv[-1] == "--list-ctrls":
+            return subprocess.CompletedProcess(argv, 0, stdout=list_out, stderr="")
         if "gain" in argv[-1]:
             raise subprocess.TimeoutExpired(argv, 3)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    def fake_list(self):
-        return {"exposure_time_absolute": {"value": 300}, "gain": {"value": 0}, "brightness": {"value": 7}}
-
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(V4L2Controls, "list", fake_list)
     got = controls.set(exposure_time_absolute=300, gain=50, brightness=7)
-    assert calls == ["--set-ctrl=exposure_time_absolute=300", "--set-ctrl=gain=50", "--set-ctrl=brightness=7"]
+    assert calls == [
+        "--set-ctrl=exposure_time_absolute=300",
+        "--set-ctrl=gain=50",
+        "--set-ctrl=brightness=7",
+        "--list-ctrls",
+    ]
     assert got == {"exposure_time_absolute": 300, "gain": 0, "brightness": 7}
-    assert controls.last_error  # the failure is recorded, not swallowed
+    assert controls.last_error  # preserved even though the follow-up list() succeeded

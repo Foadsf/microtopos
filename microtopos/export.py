@@ -410,7 +410,8 @@ def load_session(path: Path | str) -> tuple[dict, dict]:
 
 
 def export_height(path: Path | str, fmt: str, height: np.ndarray, um_per_px: float, z_unit: str,
-                  provenance: dict | None = None, title: str = "MicroTopos height") -> list[Path]:
+                  provenance: dict | None = None, title: str = "MicroTopos height",
+                  overwrite: bool = True) -> list[Path]:
     """Height export plus its validity mask (<name>.mask.png) and provenance (<name>.json).
 
     gsf: SI metres (z in frames if uncalibrated); invalid pixels are filled with the median for Gwyddion, so the
@@ -418,16 +419,17 @@ def export_height(path: Path | str, fmt: str, height: np.ndarray, um_per_px: flo
     tif: 32-bit float, invalid pixels are NaN.
     stl: visualisation mesh, invalid pixels filled with the median, z in µm (frames x pixel size if uncalibrated);
          not a measurement archive.
+    overwrite: when False (used by the control socket), refuse before writing anything if the target or either
+         derived file (.mask.png, .json) already exists. Interactive Save-As (which asks the user to confirm
+         replacement) and batch re-runs leave overwrite=True.
     """
     from . import units
 
     p = Path(path)
-    # the mask and provenance are written beside the height map: refusing here, before anything is written,
-    # keeps an existing set intact instead of silently replacing part of it (the control socket already refuses
-    # an existing height file; this covers the derived files it could not see).
-    for derived in (p.with_suffix(".mask.png"), p.with_suffix(".json")):
-        if derived.exists():
-            raise ExportError(f"{derived} exists; pick a new name")
+    if not overwrite:
+        for target in (p, p.with_suffix(".mask.png"), p.with_suffix(".json")):
+            if target.exists():
+                raise ExportError(f"{target} exists; pick a new name")
     is_um = units.is_um(z_unit)
     info = {"file": p.name, "format": fmt, "pixel_um": um_per_px, "z_unit": units.label(z_unit),
             "shape": list(height.shape), "valid_fraction": float(np.mean(np.isfinite(height))),

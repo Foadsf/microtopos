@@ -144,3 +144,43 @@ def test_status_reports_the_selected_results_warnings_and_z_scale(window, qapp):
     assert r["result_warnings"] == window.result["warnings"]
     assert r["result_z"] == {"z_mode": "stepped", "z_status": "CALIBRATED", "z_step_um": 7.67, "frames_in": 60,
                              "pauses": 9}
+
+
+@pytest.mark.characterization("POSIX AF_UNIX already had socket.settimeout on main; this exercises live QLocalServer "
+                              "timeout end to end including Windows named-pipe CancelIoEx")
+def test_ctl_request_times_out_cleanly_against_a_silent_server(qapp, tmp_path, monkeypatch):
+    """A server that accepts a connection and never replies must time out cleanly without hanging on pipe close."""
+    from PySide6.QtNetwork import QLocalServer
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    srv = QLocalServer()
+    name = f"microtopos-silent-{os.getpid()}"
+    QLocalServer.removeServer(name)
+    assert srv.listen(name)
+    conns = []
+    srv.newConnection.connect(lambda: conns.append(srv.nextPendingConnection()))
+    d = ctl.runtime_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "control-latest").write_text(srv.fullServerName() if os.name != "nt" else name, encoding="utf-8")
+    err = {}
+
+    def _run():
+        try:
+            ctl.request({"cmd": "status"}, timeout=0.3)
+        except OSError as e:
+            err["e"] = e
+
+    t0 = time.perf_counter()
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    while th.is_alive() and time.perf_counter() - t0 < 2.0:
+        qapp.processEvents()
+        time.sleep(0.01)
+    elapsed = time.perf_counter() - t0
+    for c in conns:
+        c.disconnectFromServer()
+    srv.close()
+    th.join(1.0)
+    assert not th.is_alive() and elapsed < 1.5, f"ctl.request hung for {elapsed:.2f} s"
+    assert isinstance(err.get("e"), TimeoutError)

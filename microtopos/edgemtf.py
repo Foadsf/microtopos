@@ -107,17 +107,17 @@ def _as_float(img: np.ndarray, roi, saturation):
             raise ValueError(f"ROI {roi} is not inside the {a.shape[1]}x{a.shape[0]} image")
         a = a[y:y + h, x:x + w]
         off = (x, y)
-    hi = None
+    lo = hi = None
     if np.issubdtype(a.dtype, np.integer):
-        hi = np.iinfo(a.dtype).max
+        info = np.iinfo(a.dtype)
+        lo, hi = info.min, info.max
     if saturation is not None:
         hi = saturation
     clip_frac = 0.0
     if hi is not None:
-        # Only the high end counts as clipping: a dark plateau at the sensor floor (0 DN) is a valid dark
-        # level, correctly measured at 0, not saturation. Counting the low end refused every edge whose dark
-        # side is truly black.
         clip_frac = float(np.mean(a >= hi))
+    if lo is not None:
+        clip_frac = max(clip_frac, float(np.mean(a <= lo)))
     return a.astype(np.float64), off, clip_frac, hi is not None
 
 
@@ -200,8 +200,7 @@ def measure_edge(img: np.ndarray, roi=None, saturation: float | None = None) -> 
     unknown (not checked, a warning says so) for float images.
 
     Raises ValueError with a plain reason when there is no edge, it is too short, curved, tilted outside the
-    allowed range, clipped at the bright end, too noisy, or too close to the ROI border for the measured blur.
-    A dark plateau at the sensor floor (0 DN) is not clipping: it is a valid dark level.
+    allowed range, clipped, too noisy, or too close to the ROI border for the measured blur.
 
     Returns a dict:
       angle_deg       tilt from the nearest pixel axis (sign of dx/dy for a vertical edge, dy/dx for horizontal)

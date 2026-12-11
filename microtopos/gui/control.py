@@ -360,7 +360,7 @@ class ControlServer(QObject):
         if not p.parent.is_dir():
             return False, f"folder {p.parent} does not exist"
         title, what, invalid = kinds[fmt]
-        paths = self.w._export(fmt, title, p.name, "", what, invalid, path=str(p))
+        paths = self.w._export(fmt, title, p.name, "", what, invalid, path=str(p), overwrite=False)
         if not paths:
             return False, "nothing written (no result selected, or the write failed: see recent_messages)"
         return {"written": [str(x) for x in paths]}

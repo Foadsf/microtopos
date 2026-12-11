@@ -254,7 +254,6 @@ class GrblStageDriver(StageDriver):
         self._lock = threading.Lock()  # one conversation at a time on the single serial port
         self._origin_mm = (0.0, 0.0, 0.0)  # machine position of this driver's zero
         self._wco_mm: tuple | None = None  # last WCO the controller reported
-        self._pose_cache: StagePose | None = None  # last pose a status poll confirmed (pose() falls back to it)
         self._report_mm = 1.0  # mm per status-report unit: 1, or 25.4 when the controller reports inches ($13=1)
 
     # -- units: the one place micrometres and controller units meet
@@ -283,8 +282,7 @@ class GrblStageDriver(StageDriver):
                 self._report_mm = self._read_report_unit()
                 self._origin_mm = (0.0, 0.0, 0.0)
                 self._wco_mm = None
-                _state, m = self._machine_status()  # fail now, not on the first move, if not answering
-                self._pose_cache = StagePose(*(self._to_um(m[i]) for i in range(3)), _state != "Idle", True)
+                self._machine_status()  # fail now, not on the first move, if the controller is not answering
             except Exception:
                 self._drop_port()
                 raise
@@ -397,25 +395,18 @@ class GrblStageDriver(StageDriver):
         state, m = self._machine_status(polls)
         o = self._origin_mm
         # anything but Idle is busy: a suspended move (Hold, Door) has not arrived either
-        pose = StagePose(*(self._to_um(m[i] - o[i]) for i in range(3)), state != "Idle", True)
-        self._pose_cache = pose
-        return pose, state
+        return StagePose(*(self._to_um(m[i] - o[i]) for i in range(3)), state != "Idle", True), state
 
     def pose(self) -> StagePose:
         """One status poll at most. `pose()` is called once per published frame, so waiting for WCO here (up to
         `_WCO_POLLS` round-trips under the serial lock) would stall the camera thread and `move_to()`'s own
-        polling. When the single poll reports WPos without WCO, the last confirmed pose is returned instead
-        (the frame is labelled with the last known position, never a made-up one); any other failure, and a
-        missing WCO with no confirmed pose yet, still raise. Verified against a simulated controller only."""
+        polling. When the single poll reports WPos without WCO, `_WcoMissing` (a `StageError`) is raised so the
+        caller leaves the frame unlabelled rather than attaching a stale pose. Verified against a simulated
+        controller only."""
         with self._lock:
             if self._ser is None:
                 return StagePose()
-            try:
-                return self._pose_locked(polls=1)
-            except _WcoMissing:
-                if self._pose_cache is not None:
-                    return self._pose_cache
-                raise
+            return self._pose_locked(polls=1)
 
     def move_to(self, x_um: float | None = None, y_um: float | None = None, z_um: float | None = None,
                 wait: bool = True) -> StagePose:

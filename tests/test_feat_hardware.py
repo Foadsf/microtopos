@@ -417,21 +417,28 @@ class _NeverWcoGrbl(FakeGrbl):
         return ("<" + "|".join(fields) + ">\r\n").encode()
 
 
-def test_grbl_pose_returns_the_last_confirmed_pose_when_wco_never_arrives():
-    """AP-9: pose() makes at most one status poll and returns the last confirmed pose when the controller
-    reports WPos without WCO, instead of holding the serial lock across 40 polls and then raising."""
+def test_grbl_pose_fails_in_one_poll_and_leaves_frame_unlabelled_when_wco_missing():
+    """AP-9: pose() makes at most one status poll when WPos arrives without WCO (instead of holding the
+    serial lock across _WCO_POLLS polls) and raises StageError so FrameSource._publish leaves the frame
+    unlabelled rather than attaching a stale pose."""
     fake = _NeverWcoGrbl(report="MPos")
     drv = _grbl(fake)
     drv.connect()
     assert drv.pose() == StagePose(0.0, 0.0, 0.0, False, True)  # the pose connect() confirmed
+    fake.mpos = [1.0, 2.0, 3.0]
     fake.report = "WPos"  # the controller stops reporting MPos (e.g. $10 changed) and never sends WCO
     polls_before = fake.written.count("?")
     t0 = time.perf_counter()
-    pose = drv.pose()
+    with pytest.raises(StageError, match="WCO"):
+        drv.pose()
     took = time.perf_counter() - t0
-    assert pose == StagePose(0.0, 0.0, 0.0, False, True)  # the last confirmed pose, not a made-up one
     assert fake.written.count("?") - polls_before == 1  # exactly one status poll, not _WCO_POLLS
     assert took < 1.0
+    src = FrameSource()
+    src.stage_driver = drv
+    src.label_with_stage = True
+    src._publish(np.zeros((8, 8, 3), np.uint8))
+    assert src.latest()[3] is None  # unlabelled, never a stale (0, 0, 0) pose
 
 
 def test_grbl_pose_is_answered_while_another_thread_waits_for_a_move():

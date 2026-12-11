@@ -47,10 +47,27 @@ def _find(pid: int | None) -> str:
     return pointer.read_text(encoding="utf-8").strip()
 
 
+def _cancel_win32_io(f) -> None:
+    """Cancel a pending synchronous read on a Windows pipe handle so `f.close()` does not block."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(f.fileno())
+        cancel = ctypes.windll.kernel32.CancelIoEx
+        cancel.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cancel.restype = ctypes.c_int
+        cancel(ctypes.c_void_p(handle), None)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def _readline_with_timeout(f, timeout: float) -> bytes:
     """One blocking pipe read with a deadline. A Windows named pipe opened as a file has no timeout of its own,
-    so the read runs on a daemon thread and the caller waits at most `timeout` seconds for it (code-read only:
-    there is no Windows machine here to run it on)."""
+    so the read runs on a daemon thread and on timeout pending I/O on the handle is cancelled with CancelIoEx so
+    closing the pipe does not block behind the stuck read."""
     import queue
     import threading
 
@@ -62,10 +79,13 @@ def _readline_with_timeout(f, timeout: float) -> bytes:
         except BaseException as e:  # noqa: BLE001 - report the failure to the waiting thread
             q.put(e)
 
-    threading.Thread(target=_read, daemon=True).start()
+    t = threading.Thread(target=_read, daemon=True)
+    t.start()
     try:
         line = q.get(timeout=timeout)
     except queue.Empty as exc:
+        _cancel_win32_io(f)
+        t.join(timeout=1.0)
         raise TimeoutError(f"no reply within {timeout:g} s") from exc
     if isinstance(line, BaseException):
         raise line

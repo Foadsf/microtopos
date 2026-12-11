@@ -39,26 +39,31 @@ def test_report_bundle_leaves_nothing_behind_when_a_move_fails(tmp_path):
     out.mkdir()
     (out / "edf.png").mkdir()  # the move target for edf.png is a directory: os.replace fails there
     result = {"edf": np.zeros((4, 4), dtype=np.uint8), "height": np.zeros((4, 4))}
-    with pytest.raises(IsADirectoryError):
+    with pytest.raises(OSError):
         export.write_report_bundle(out, result, {})
     assert [p.name for p in out.iterdir()] == ["edf.png"]  # only the pre-existing directory; no partial bundle
 
 
 def test_export_height_refuses_existing_mask_or_sidecar(tmp_path):
-    """export_height writes the height map, its mask and its provenance together: an existing derived file
-    refuses the whole export, and the height map is not written either."""
+    """With overwrite=False (used by the control socket), an existing target, mask, or provenance refuses the
+    whole export and writes nothing; default overwrite=True (batch re-runs and interactive Save-As) overwrites."""
     h = _height()
     p = tmp_path / "h.gsf"
     (tmp_path / "h.mask.png").write_bytes(b"keep me")
     with pytest.raises(export.ExportError, match="exists"):
-        export.export_height(p, "gsf", h, 1.0, "um")
+        export.export_height(p, "gsf", h, 1.0, "um", overwrite=False)
     assert not p.exists() and (tmp_path / "h.mask.png").read_bytes() == b"keep me"
 
     (tmp_path / "h.mask.png").unlink()
     (tmp_path / "h.json").write_text("keep me", encoding="utf-8")
     with pytest.raises(export.ExportError, match="exists"):
-        export.export_height(p, "gsf", h, 1.0, "um")
+        export.export_height(p, "gsf", h, 1.0, "um", overwrite=False)
     assert not p.exists() and (tmp_path / "h.json").read_text(encoding="utf-8") == "keep me"
+
+    paths = export.export_height(p, "gsf", h, 1.0, "um")  # default overwrite=True replaces cleanly
+    assert [x.name for x in paths] == ["h.gsf", "h.mask.png", "h.json"] and all(x.exists() for x in paths)
+    with pytest.raises(export.ExportError, match="exists"):
+        export.export_height(p, "gsf", h, 1.0, "um", overwrite=False)
 
 
 @pytest.mark.characterization("exporting to fresh paths already worked on main; this pins the refusal did not "

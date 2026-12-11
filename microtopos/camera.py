@@ -173,13 +173,15 @@ class V4L2Controls:
         controls are still tried, and the return is the final read-back of everything asked for."""
         if not self.available:
             return {}
+        set_err: str | None = None
         for k, v in values.items():
             try:
                 r = subprocess.run(["v4l2-ctl", "-d", self.path, f"--set-ctrl={k}={int(v)}"],
                                    capture_output=True, text=True, timeout=3, check=False)
             except (subprocess.SubprocessError, OSError) as e:
+                set_err = str(e)
                 with self._lock:
-                    self.last_error = str(e)
+                    self.last_error = set_err
                 _log.warning("v4l2-ctl %s: setting %s=%s failed: %s", self.path, k, int(v), e)
                 continue
             if r.returncode:
@@ -188,6 +190,10 @@ class V4L2Controls:
             else:
                 _log.debug("v4l2-ctl %s: set %s=%s", self.path, k, int(v))
         cur = self.list()
+        if set_err is not None:
+            with self._lock:
+                if self.last_error is None:  # list() succeeded and cleared last_error; keep the set() failure
+                    self.last_error = set_err
         if not cur:
             return {}  # the device cannot be read back at all: no read-back to report (and last_error says why)
         got = {k: cur.get(k, {}).get("value") for k in values}

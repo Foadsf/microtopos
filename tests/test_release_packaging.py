@@ -77,7 +77,7 @@ def test_build_refuses_a_missing_dist_artefact_with_its_path(tmp_path):
     FileNotFoundError from the copy."""
     build = _load_build_script()
     missing = tmp_path / "dist" / "microtopos"
-    with pytest.raises(SystemExit, match=str(missing)):
+    with pytest.raises(SystemExit, match=re.escape(str(missing))):
         build.require_artefact(missing)
     present = tmp_path / "x"
     present.write_bytes(b"x")

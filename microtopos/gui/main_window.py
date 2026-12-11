@@ -1780,7 +1780,12 @@ class MainWindow(QMainWindow):
             # (an override that returns None, e.g. a source with no thread of its own) counts as stopped
             if self.source.stop() is False:
                 # the old capture thread is still alive (and may still hold the device): do not start a
-                # replacement on top of it; the user can switch again once it has stopped
+                # replacement on top of it, and restore the combo box so the user can pick again once stopped
+                prev = getattr(self, "_source_idx", None)
+                if prev is not None and 0 <= prev < self.cmb_source.count():
+                    self.cmb_source.blockSignals(True)
+                    self.cmb_source.setCurrentIndex(prev)
+                    self.cmb_source.blockSignals(False)
                 self.notify("The previous source did not stop; not switching sources yet.", "danger")
                 return
             self.engine.set_source(None)
@@ -1801,6 +1806,7 @@ class MainWindow(QMainWindow):
             self.sim_source = None
             self.source = CameraSource(info, w, h, 25)
         self.source.start()
+        self._source_idx = idx
         self.engine.set_source(self.source)
         self.coverage_group.hide()
         if isinstance(self.stage_driver, SimulatedStageDriver) and self.stage_driver.sim_source is not self.sim_source:
@@ -3736,7 +3742,8 @@ class MainWindow(QMainWindow):
         box.setTextFormat(Qt.RichText)
         return box.exec() == QMessageBox.Save
 
-    def _export(self, fmt, title, name, filt, what, invalid, path: str | None = None) -> list | None:
+    def _export(self, fmt, title, name, filt, what, invalid, path: str | None = None,
+                overwrite: bool = True) -> list | None:
         """Export the selected result. With `path` (the control socket) there is no file dialog and no confirmation:
         the caller named the file. Returns the paths written, None when nothing was."""
         if not (self._need_result() and (p := path or self._save_path(title, name, filt))):
@@ -3749,7 +3756,8 @@ class MainWindow(QMainWindow):
         prov["software"] = f"MicroTopos {__version__}"
         try:
             paths = export.export_height(p, fmt, r["sl_surface"], r["um_per_px"], r["z_unit"], prov,
-                                         f"MicroTopos {r['objective']} {r.get('z_status')}")
+                                         f"MicroTopos {r['objective']} {r.get('z_status')}",
+                                         overwrite=overwrite)
             self.notify(f"Saved {paths[0]} (+ mask and provenance)", "success")
             return paths
         except (OSError, UnicodeEncodeError, ValueError) as e:

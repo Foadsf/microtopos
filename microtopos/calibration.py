@@ -117,7 +117,11 @@ def radiometric_key(shape: tuple[int, int], exposure: float | None) -> str:
     matches and must be re-recorded (a miss leaves the frame uncorrected, a wrong dark would corrupt it).
     """
     h, w = shape[:2]
-    exp = "auto" if exposure is None else f"{round(float(exposure), 1):g}"
+    if exposure is None:
+        exp = "auto"
+    else:
+        val = round(float(exposure), 1)
+        exp = "0" if val == 0 else (f"{int(val)}" if val.is_integer() else f"{val:.1f}")
     return f"{w}x{h}@{exp}"
 
 

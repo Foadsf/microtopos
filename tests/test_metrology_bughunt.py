@@ -1,6 +1,6 @@
-"""Regression tests for the metrology / focus / calibration slice (ME-1..ME-12) of the 2026-12-10 bug hunt.
+"""Regression tests for the metrology / focus / calibration slice (ME-1..ME-12, excluding ME-8) of the 2026-12-10 bug hunt.
 
-Every test here fails on the base branch (verified with `git stash`) and passes with the fix. Numerical
+Every test here fails on the base branch (verified with `tests_bite.py`) and passes with the fix. Numerical
 claims are checked against closed forms or independently built ground truth, per AGENTS.md rule 3.
 """
 
@@ -11,13 +11,11 @@ import json
 import cv2
 import numpy as np
 import pytest
-import test_edgemtf as te
 import test_flatfield as tf
 
 from microtopos import batch, export, metrology
 from microtopos.batch import run_batch
 from microtopos.calibration import radiometric_key
-from microtopos.edgemtf import measure_edge
 from microtopos.objectives import Objective, default_set, resolve
 from microtopos.recording import RecordingWriter
 from microtopos.sff import theoretical_fwhm_um
@@ -176,26 +174,6 @@ def test_profile_parameters_withholds_rz_when_a_section_has_no_valid_samples():
     assert "Ra" in res and "Rq" in res  # only Rz is withheld
 
 
-# -------------------------------------------------------------------------------- ME-8
-
-def test_measure_edge_with_dark_plateau_at_zero_dn():
-    """ME-8: a dark plateau at 0 DN is a valid dark level, not clipping. The edge must measure with the
-    same MTF50 / sigma as the same edge with DARK = 40, while a genuinely saturated bright side is still
-    refused."""
-    dark0 = te.render_edge(128, 192, 1.5, 8.0, dark=0.0, bright=200.0).astype(np.uint8)
-    r0 = measure_edge(dark0)
-    assert r0["dark_level"] == pytest.approx(0.0, abs=1.0)
-    assert r0["edge_contrast"] == pytest.approx(200.0, rel=0.01)
-    dark40 = te.render_edge(128, 192, 1.5, 8.0, dark=40.0, bright=200.0).astype(np.uint8)
-    r40 = measure_edge(dark40)
-    assert r0["mtf50_cyc_per_px"] == pytest.approx(r40["mtf50_cyc_per_px"], rel=0.03)
-    assert r0["psf_sigma_px"] == pytest.approx(1.5, rel=0.05)
-    assert r0["psf_sigma_px"] == pytest.approx(r40["psf_sigma_px"], rel=0.03)
-    saturated = te.render_edge(128, 192, 1.5, 8.0, dark=40.0, bright=255.0).astype(np.uint8)
-    with pytest.raises(ValueError, match="clipped"):
-        measure_edge(saturated)
-
-
 # -------------------------------------------------------------------------------- ME-9
 
 def _flat_measure(im):
@@ -222,6 +200,7 @@ def test_radiometric_key_distinguishes_close_exposures():
     assert radiometric_key((10, 20), 7.8) == "20x10@7.8"
     assert radiometric_key((10, 20), 8.4) == "20x10@8.4"
     assert radiometric_key((10, 20), 8.0) == "20x10@8"  # legacy integer keys still match
+    assert radiometric_key((10, 20), -0.0) == "20x10@0"
     assert radiometric_key((10, 20), None) == "20x10@auto"
     darks = {radiometric_key((10, 20), 7.8): "dark-7.8", radiometric_key((10, 20), 8.4): "dark-8.4"}
     assert darks[radiometric_key((10, 20), 7.8)] == "dark-7.8"

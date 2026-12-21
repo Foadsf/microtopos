@@ -29,7 +29,7 @@ import numpy as np
 from . import metrology, sff, units
 from .backend import focus_map_backend
 from .calibration import bgr_to_rgb_u8
-from .focus import focus_map, tile_scores
+from .focus import brightness_reach_px, contrast_normalise, focus_map, tile_scores
 from .optics import Objective
 from .registration import RegistrationCancelled, register_sweep, warp_scale_shift, warp_support, warp_to_reference
 
@@ -124,10 +124,11 @@ def estimate_peak_bytes(n: int, ph: int, pw: int) -> int:
 def strip_halo_rows(measure: str, window: int, psf_px: float) -> int:
     """Rows of context a strip needs on each side so its focus map equals the full-frame one: the focus window's
     half width plus the measure's own filter reach (DoG: Gaussian kernel radius of the wide blur, ~4 sigma; Sobel and
-    the SML kernel: 1 px; Vollath shifts columns only). The warp needs no halo: each strip is warped straight
+    the SML kernel: 1 px; Vollath shifts columns only), or the reach of the local brightness box of the contrast
+    normalisation when that is wider. The warp needs no halo: each strip is warped straight
     from the full frame (see registration.warp_to_reference rows=)."""
     reach = {"DoG band-pass": math.ceil(4.0 * 2.5 * max(0.8, 0.8 * psf_px)) + 1, "Tenengrad": 1, "SML": 1}.get(measure, 0)
-    return int(reach + window // 2 + 2)
+    return int(max(reach + window // 2, brightness_reach_px(window)) + 2)
 
 
 def estimate_tiled_peak_bytes(n: int, ph: int, pw: int, n_strips: int, halo: int) -> int:
@@ -352,6 +353,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
             if k % 16 == 0:
                 check_cancel()
             fv[k], used = focus_map_backend(aligned[k], st.measure, window, psf_px, st.backend)
+            fv[k] = contrast_normalise(fv[k], aligned[k], window)
             ran.add(used)
         done("focus")
 
@@ -394,6 +396,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
                 warp_to_reference(proc_frame(k), warps[k], out=full)
                 aligned[k] = full[r0:r1]
                 fv[k], used = focus_map_backend(aligned[k], st.measure, window, psf_px, st.backend)
+                fv[k] = contrast_normalise(fv[k], aligned[k], window)
                 ran.add(used)
             sfit = sff.fit_depth(fv[:, core], z, st.conf_threshold)
             w = sff.softmax_weights_inplace(fv[:, core])

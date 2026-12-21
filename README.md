@@ -340,6 +340,15 @@ The left panel is a checklist; each step shows a status chip.
    carries them along, removing keeps them). The lateral scale still needs a stage micrometer for each objective.
 3. **Dark & flat** (optional): 24-frame averages, stored per objective, capture size and exposure. Without a
    blank, "Estimate flat while panning" derives the flat from a pan in two directions (stored as estimated).
+   Heights do not need the flat, and do not depend on the lighting: each pixel's focus value is divided by the
+   square of its local brightness (`focus.contrast_normalise`), so uneven light, and light that changes during a
+   sweep (a lamp switched on, moved or dimmed), cancels. On a simulated 10× sweep in which a second light came on
+   halfway, brightening part of the field up to 2.5×, the height error there stayed within 5 % of that under
+   steady light; with the raw focus energy it grew 2.3–4.7× and 16–39 % of the pixels went more than 3 µm wrong.
+   Not removed: stray light that adds to the image without coming from the specimen, and the camera offset, so
+   record a dark (lights off, any lighting setup, once per exposure). The flat still evens the shading of the
+   all-in-focus image and the intensity values; a light changed during a sweep shows in that image, not in the
+   heights.
 4. **Lateral scale**: drag the blue line over a stage micrometer interval and enter its length. Until then all
    lateral lengths are labelled NOMINAL.
 5. **Z scale**: the knob has no encoder. A hand sweep's heights are *relative focus progression* in camera frames

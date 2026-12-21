@@ -14,7 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -660,6 +660,9 @@ class MainWindow(QMainWindow):
                                   "to the next stop. The heights use one step per marked stop.")
         self.btn_stop.setVisible(False)
         h.addWidget(self.btn_stop)
+        # Enter marks a stop wherever the keyboard focus is (eventFilter): during a stepped capture nothing is typed,
+        # and a focused drop-down or number box would otherwise take the key
+        QApplication.instance().installEventFilter(self)
         self.btn_rec = QPushButton("Record raw stream")
         self.btn_rec.setCheckable(True)
         self.btn_rec.setFocusPolicy(Qt.TabFocus)
@@ -1790,12 +1793,19 @@ class MainWindow(QMainWindow):
             if not event.isAutoRepeat():
                 self._toggle_manual()
             event.accept()
-        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and not self._typing() and self.btn_stop.isVisible():
-            if not event.isAutoRepeat():
-                self._mark_stop()
-            event.accept()
         else:
             super().keyPressEvent(event)
+
+    def eventFilter(self, obj, event):
+        """Enter or Return in this window during a stepped Z capture ('Stop reached' shown) marks a stop, whatever
+        widget has the keyboard focus, unless a dialog is open."""
+        if (event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                and isinstance(obj, QWidget) and obj.window() is self and self.btn_stop.isVisible()
+                and QApplication.activeModalWidget() is None):
+            if not event.isAutoRepeat():
+                self._mark_stop()
+            return True
+        return super().eventFilter(obj, event)
 
     @staticmethod
     def _typing() -> bool:

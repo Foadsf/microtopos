@@ -418,7 +418,8 @@ def test_gui_enter_marks_a_stop_and_marked_stops_are_reconstructed(window):
     w._toggle_manual()  # Start Z capture
     app.processEvents()
     assert w.btn_stop.isVisible() and w.btn_stop.text() == STOP_BUTTON
-    QTest.keyClick(w, Qt.Key_Return)
+    w.cmb_obj.setFocus()  # focus left in a drop-down (the objective was just changed) must not take the key
+    QTest.keyClick(w.cmb_obj, Qt.Key_Return)
     assert w.engine.stop_busy
     w._toggle_manual()  # Finish
     app.processEvents()

@@ -51,9 +51,20 @@ v0.14.0 adds heights in µm without the even-knob-speed assumption, and makes th
   second, repeat through focus, with Start Z capture on. Each pause is detected from the focus tiles and is one z
   position, `divisions × µm per division` apart, so the speed of each turn does not matter. On simulated stepped
   sweeps (10×/0.25 and 40×/0.85, five seeds each, turns of 1–3 frames at random) the height slope against the truth
-  was 0.97–0.99; the even-speed hand path, given the true total travel, gave 0.86–0.99 on the same frames. Pauses
-  missed far out of focus shift the relief without changing it; a turn of the wrong size cannot be detected. On the
-  real microscope it has so far been run only on the shim sweeps described under knob calibration below.
+  was 0.97–0.99; the even-speed hand path, given the true total travel, gave 0.86–0.99 on the same frames. A stop
+  where nothing in the view is near focus leaves no pause in the images (between the two surfaces of a step at 10×,
+  for example), and every height above it is then one step short; a turn of the wrong size cannot be detected.
+- **Dial travel** (Z scale step, or `microtopos-ctl stepped --travel-mm`): with a dial indicator on the stage, step
+  by its lines and enter the reading at Finish minus the reading at Start before *Reconstruct last sweep*. The
+  travel fixes the number of stops; the stops nothing showed are put where the sweep spent the time for them (each
+  stretch of the capture is owed its time ÷ the typical stop-and-turn cycle), and a pause split in two by noise is
+  taken as one stop. A travel that does not fit the pauses seen is not used, and the result says so. On a simulated
+  10×/0.25 sweep with the first stops and three in the middle of the relief unseen, every pause got its true stop
+  number and the height slope against the truth was within 5 %. On the real ToupTek camera (2026-12-20, 10×/0.25,
+  a feeler-gauge blade lying on the stage, 0.01 mm stops read on the dial) the live map without the travel gave the
+  blade 176 µm above the base; the same recording with the 0.305 mm travel gives about 190 µm, and the 4× sweep of the
+  same placement over the same part of the edge gave 197 µm. A stop placed in the wrong gap still changes the heights
+  across that gap by one step; nothing measures that. The box is cleared when the next Z capture starts.
   `microtopos-batch --stepped STEP_UM` does the same for a recording.
   A stepped sweep must be captured with Start Z capture: a focus movement the app finds on its own ends at the first
   pause, so with Stepped sweeps ticked it is refused with that instruction. Turn in one direction only: turning back
@@ -228,6 +239,41 @@ v4l2loopback publishes it as a virtual webcam that MicroTopos opens like any oth
 - **A motorised focus gives real Z.** If a stepper drives the focus knob, state each sweep's travel (steps × step
   size) and direction with "Set Z…" for heights in µm.
 
+#### ToupTek UCMOS03100KPA (USB 04b4:1506, sold by BMS)
+
+This camera is not a webcam: it speaks ToupTek's own USB protocol, so no V4L2/DirectShow/AVFoundation driver
+shows it, and Linux's `gspca_touptek` drops every frame (it only knows the 8 MP MU800's sizes). MicroTopos drives
+it itself over libusb (`microtopos/usbcam.py`): no vendor SDK, no kernel module, the same code on every operating
+system and processor libusb supports. It appears in the source list as *ToupTek UCMOS03100KPA (BMS)* and is picked
+over the simulator and a laptop webcam.
+
+One-time set-up so a normal user may open it:
+
+- **Linux**: `sudo cp packaging/linux/70-microtopos-usb-cameras.rules /etc/udev/rules.d/ && sudo udevadm control
+  --reload && sudo udevadm trigger`, then replug. Do not bind `gspca_touptek` to it (`new_id`); if it is bound,
+  MicroTopos detaches it.
+- **Windows**: bind the WinUSB driver once with [Zadig](https://zadig.akeo.ie) (GPL): *Options → List All Devices*,
+  *USB2.0 Camera*, *WinUSB*, *Install Driver*.
+- **macOS**: nothing to install.
+
+What it delivers: 2046×1536 at up to 6.0 fps or 2×2-binned 1022×768 (full field) at up to 19.7 fps (measured: a
+frame lasts 1562 or 794 rows, or the exposure plus one row when that is longer), 8-bit, demosaiced in
+MicroTopos with the sensor's own colour (white balance is the app's, as for any camera). Exposure 0.1 ms–2 s in
+whole sensor rows, from a row time measured on frame periods (106.68 µs full, 64.02 µs binned); analog gain
+1–15.75× (**Gain** under *Advanced camera settings*, `microtopos-ctl gain`, `microtopos-record --gain`). The
+sensor has no automatic exposure: *Automatic exposure* is done in software on the raw frame. The black level is
+measured at every stream start (frame at zero gain: 10–11 DN here). A frame that lost data on the bus is dropped,
+never shown; the read-back counts them (`frames_broken`).
+
+How this was established, on one camera, on Linux, 2026-12-18 (details in `usbcam.py`): the sensor obeys an
+Aptina MT9T001-compatible register map (window, shutter, pixel clock, binning and gain each checked by their effect
+on the frames); no register can be read back, so the chip is identified by behaviour only. The pixel clock is
+halved because the full rate (~38 MB/s at 2048×1536) lost data on this USB 2.0 bus. Green is at (0,1)/(1,0) of the
+Bayer grid (measured); red at (0,0) and blue at (1,1) is the assumption in use until it is checked on a coloured
+specimen. The lateral scale stays NOMINAL until it is calibrated with this camera: the nominal value does not know
+the sensor's 3.2 µm pixels or the 0.5× (or 1×) relay lens in the tube. Windows and macOS use the same libusb calls
+but have not been run with this camera.
+
 v0.8 follows an external source review (November 2026). It adds:
 
 - a self-test gate that cannot pass a failing NumPy verdict;
@@ -259,7 +305,7 @@ The left panel is a checklist; each step shows a status chip.
    lateral lengths are labelled NOMINAL.
 5. **Z scale**: the knob has no encoder. A hand sweep's heights are *relative focus progression* in camera frames
    (constant knob speed assumed), with an unknown direction unless you state it. *Set Z…* binds the knob travel
-   and direction to one sweep (CALIBRATED, that sweep only). A stored µm-per-frame value, or the experimental DOF
+   and direction to one sweep (µm, ESTIMATED: the even knob speed is still assumed; that sweep only). A stored µm-per-frame value, or the experimental DOF
    ruler, is applied to later sweeps as ESTIMATED. With **Stepped sweeps** ticked, a sweep made of equal turns and
    pauses is measured in µm from the knob's µm per division (typed in: ESTIMATED; calibrated against a shim step:
    CALIBRATED); the page shows the step as a fraction of the objective's depth of field (about 0.3 is good).
@@ -283,7 +329,7 @@ session files (schema 2), also for a mosaic alone.
 
 | Stage | Method |
 |---|---|
-| Capture | MJPG via V4L2 (Linux, `v4l2-ctl` for controls) or OpenCV; latest-frame pull model for the live view; every frame keeps its source sequence number and time |
+| Capture | MJPG via V4L2 (Linux, `v4l2-ctl` for controls) or OpenCV; ToupTek USB cameras over libusb with their own driver (`usbcam.py`: queued bulk transfers, whole-frame check, demosaic); latest-frame pull model for the live view; every frame keeps its source sequence number and time |
 | Recording / replay | one writer (MJPEG bytes, or lossless PNG when the backend decodes), checked writes, a manifest with per-frame file, sequence, time, size and CRC; replay validates the manifest, skips damaged frames as gaps; an ordered mode with back-pressure for exhaustive, deterministic analysis (`microtopos-batch`) |
 | Motion state | phase correlation + sharpness trend on a 320 px copy, every feature normalised by its own quiet-time noise, entry/exit hysteresis, scene-cut detection that first checks for a fast (blurred) pan with a band-pass match |
 | Mosaic | band-pass phase correlation refined by ECC (motion blur splits the phase-only peak), verified by normalised cross-correlation, motion-predicted acceptance of weaker matches, keyframe pose graph with consistency-checked loop closures, unbounded 512 px tiles, relocalisation after tracking loss, separate areas when a view cannot be placed |
@@ -357,7 +403,10 @@ Real specimen (`--real recordings/…`, texture and noise from the Bresser camer
 - Manual Z: a hand sweep assumes a constant knob speed while moving; its scale holds for that sweep only, and its
   sign is unknown unless stated. A stepped sweep removes the speed assumption but relies on every turn being the
   stated number of divisions and every pause lasting at least 3 frames; a hesitation of 3 frames inside a turn
-  counts as a pause. Its knob calibration is only as good as the shim's thickness, its flatness on the base, and
+  counts as a pause. A long sweep is thinned 2:1 each time it reaches 240 frames, so a 2 s pause at 5.8 fps keeps
+  only 3 frames after two thinnings: whether it is found then depends on which frames were kept (the 10× recording
+  above gave 24 or 28 pauses depending on the thinning phase). Give the dial travel, which puts the lost stops back,
+  or pause longer. Its knob calibration is only as good as the shim's thickness, its flatness on the base, and
   the step fit (reported as a standard error). A measured Z (the stage drivers) removes this, but it has only been exercised with
   the simulator and a fake Grbl, and a stage that settles or jitters in z is handled only for repeated labels: equal
   z runs are merged into one frame, jitter inside a position is not modelled.

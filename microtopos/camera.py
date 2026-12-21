@@ -47,10 +47,16 @@ class CameraInfo:
     index: int
     name: str
     path: str = ""
+    usb: object | None = None  # usbcam.UsbDevice for a camera driven over libusb (no V4L2/DirectShow/AVFoundation)
 
 
 def list_cameras() -> list[CameraInfo]:
-    """Video capture devices. On Linux, uses sysfs names and skips metadata-only nodes."""
+    """Video capture devices, then the USB cameras MicroTopos drives itself over libusb (usbcam.MODELS).
+
+    On Linux, uses sysfs names and skips metadata-only nodes, and skips a V4L2 node that belongs to one of the libusb
+    cameras (gspca_touptek bound by hand to a ToupTek camera it cannot stream)."""
+    from . import usbcam
+
     cams: list[CameraInfo] = []
     if sys.platform.startswith("linux"):
         for dev in sorted(glob.glob("/dev/video*"), key=lambda p: int(re.sub(r"\D", "", p) or 0)):
@@ -60,15 +66,32 @@ def list_cameras() -> list[CameraInfo]:
                     name = fh.read().strip()
             except OSError:
                 name = dev
+            if _v4l2_usb_id(idx) in usbcam.MODELS:
+                _log.info("%s (%s) is a USB camera MicroTopos drives over libusb; its V4L2 node is skipped", dev, name)
+                continue
             if _v4l2_is_capture(dev):
                 cams.append(CameraInfo(idx, name, dev))
-        return cams
-    for idx in range(4):
-        cap = cv2.VideoCapture(idx)
-        if cap.isOpened():
-            cams.append(CameraInfo(idx, f"Camera {idx} ({cap.getBackendName()})"))
-        cap.release()
+    else:
+        for idx in range(4):
+            cap = cv2.VideoCapture(idx)
+            if cap.isOpened():
+                cams.append(CameraInfo(idx, f"Camera {idx} ({cap.getBackendName()})"))
+            cap.release()
+    for d in usbcam.list_devices():
+        cams.append(CameraInfo(-1, d.model.name, d.path, usb=d))
     return cams
+
+
+def _v4l2_usb_id(idx: int) -> tuple[int, int] | None:
+    """(vendor, product) of the USB device behind /dev/video<idx>, from sysfs; None when it is not USB."""
+    base = f"/sys/class/video4linux/video{idx}/device"
+    for up in ("/..", ""):  # the node's device is the USB interface; its parent is the USB device
+        try:
+            with open(f"{base}{up}/idVendor") as v, open(f"{base}{up}/idProduct") as p:
+                return int(v.read(), 16), int(p.read(), 16)
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def _v4l2_is_capture(dev: str) -> bool:
@@ -93,7 +116,10 @@ def camera_modes(info: CameraInfo) -> list[str]:
 
     Read from `v4l2-ctl --list-formats-ext` (Linux). A device that lists no MJPG contributes all of its sizes. When
     the device cannot be asked (no v4l2-ctl, no device path, an error or an empty answer), SUPPORTED_RESOLUTIONS is
-    returned: those sizes are requests that the driver may round to a mode it has."""
+    returned: those sizes are requests that the driver may round to a mode it has. A libusb camera lists the sizes it
+    delivers (usbcam.Mode.label)."""
+    if info.usb is not None:
+        return [m.label for m in info.usb.model.modes]
     if info.path and shutil.which("v4l2-ctl"):
         try:
             out = subprocess.run(["v4l2-ctl", "-d", info.path, "--list-formats-ext"], capture_output=True, text=True,
@@ -588,6 +614,226 @@ class CameraSource(FrameSource):
         cap.release()
         if self.rec_writer is not None:  # the stream ended while recording: finalise the manifest
             self.stop_recording()
+
+
+class UsbCameraSource(CameraSource):
+    """A camera MicroTopos drives itself over libusb (usbcam.py), e.g. the ToupTek UCMOS03100KPA.
+
+    Same interface as CameraSource (exposure in 100 us units, recording, read-back), plus an analog gain. The
+    capture thread does all device I/O; set_manual_exposure / set_gain only record the request (as in
+    CameraSource). Automatic exposure (exposure None) is done here in software, since the sensor has none: the
+    shutter is scaled until the 99.5th percentile of the raw frame is AE_TARGET_DN, up to AE_MAX_S."""
+
+    AE_TARGET_DN = 200.0
+    AE_MAX_S = 0.5
+    AE_DEADBAND = 0.08  # relative change below which the software automatic exposure leaves the shutter alone
+    NO_FRAME_S = 3.0  # no frame for this long (beyond one frame period) counts as a lost camera: reconnect
+    RECONNECT_WAIT_S = 1.0
+
+    def __init__(self, info: CameraInfo, width: int = 0, height: int = 0, fps: int = 25, gain: float = 1.0,
+                 transport_factory=None):
+        from . import usbcam
+
+        super().__init__(info, width, height, fps)
+        self._usbcam = usbcam
+        self.device = info.usb
+        self.model = info.usb.model
+        self.mode = next((m for m in self.model.modes if m.delivered == (width, height)), self.model.modes[0])
+        self._transport_factory = transport_factory or usbcam.Libusb1Transport
+        self._gain_want = float(gain)
+        self._auto = False
+        self._skip = 0
+        self.cam = None
+        self.black_dn: float | None = None  # sensor pedestal, measured at every stream start (_measure_black)
+        self.frames_broken = 0
+
+    # ------------------------------------------------------------------ controls (any thread: requests only)
+    def exposure_range(self) -> tuple[int, int]:
+        u = self._usbcam
+        return u.exposure_units(u.EXPOSURE_MIN_S), u.exposure_units(u.EXPOSURE_MAX_S)
+
+    def gain_range(self) -> tuple[float, float]:
+        return self._usbcam.GAIN_MIN, self._usbcam.GAIN_MAX
+
+    def set_gain(self, gain: float) -> None:
+        with self._ctrl_lock:
+            self._gain_want = float(gain)
+            self._apply_pending = True
+
+    def request_gain_prime(self) -> bool:
+        return False  # no hidden automatic gain on this camera: the gain is the one set (see CameraSource)
+
+    def set_manual_exposure(self, exposure: int | None, sharpness_off: bool = True) -> dict:
+        with self._ctrl_lock:
+            self._want = (exposure, sharpness_off)
+            self._apply_pending = True
+            return dict(self.applied)  # the capture thread applies it (also at the next stream start)
+
+    def open(self):
+        raise RuntimeError("a libusb camera is not opened through OpenCV")
+
+    # ------------------------------------------------------------------ capture thread
+    def _apply_controls(self, cap=None, want=None, prime: bool = False) -> dict:
+        cam = self.cam
+        if cam is None:
+            return {}
+        exposure = want[0] if want is not None else None
+        with self._ctrl_lock:
+            gain = self._gain_want
+        if exposure is None:
+            self._auto = True
+        else:
+            self._auto = False
+            cam.set_exposure(self._usbcam.exposure_seconds(exposure))
+        cam.set_gain(gain)
+        return self._report()
+
+    def _report(self) -> dict:
+        cam = self.cam
+        if cam is None:
+            return {}
+        return {"exposure_ms": round(cam.rows * cam.mode.row_time_s * 1e3, 3), "exposure_rows": cam.rows,
+                "auto_exposure": "software" if self._auto else "off", "gain": cam.gain,
+                "black_dn": self.black_dn, "frames_broken": self.frames_broken}
+
+    def _find_device(self):
+        """The camera to open: the one listed, else (after a replug the bus address changes) any of this model."""
+        devs = [d for d in self._usbcam.list_devices() if d.model is self.model]
+        for d in devs:
+            if (d.bus, d.address) == (self.device.bus, self.device.address):
+                return d
+        if not devs:
+            raise self._usbcam.UsbCameraError(f"{self.model.name} is not connected")
+        self.device = devs[0]
+        return devs[0]
+
+    def _measure_black(self, cam) -> None:
+        """Black pedestal: one frame with the analog gain at zero (register 0x35 bits 5:0 = 0), median DN."""
+        cam.set_gain_register(0)
+        try:
+            frame, t0 = None, time.perf_counter()
+            n = 0
+            while self._running and time.perf_counter() - t0 < 4 * cam.frame_period_s + 1.0:
+                raw = cam.next_frame(0.1)
+                if raw is None:
+                    continue
+                n += 1
+                if n > self._usbcam.FIRST_FRAMES_DROPPED:
+                    frame = raw
+                    break
+            if frame is not None:
+                self.black_dn = float(np.median(frame[::4, :-2:4]))
+                _log.info("camera %s: black pedestal %.2f DN", self.camera_name, self.black_dn)
+        finally:
+            cam.set_gain(cam.gain)
+
+    def _auto_step(self, raw: np.ndarray) -> None:
+        cam = self.cam
+        black = self.black_dn or 0.0
+        p = float(np.percentile(raw[::4, :-2:4], 99.5))
+        cur = cam.rows * cam.mode.row_time_s
+        if p >= 250:
+            new = cur * 0.5
+        else:
+            new = cur * (self.AE_TARGET_DN - black) / max(p - black, 1.0)
+        new = float(np.clip(new, self._usbcam.EXPOSURE_MIN_S, self.AE_MAX_S))
+        if abs(new - cur) > self.AE_DEADBAND * cur:
+            cam.set_exposure(new)
+            self._skip = self._usbcam.FIRST_FRAMES_DROPPED  # judge only frames taken with the new shutter
+            with self._ctrl_lock:
+                self.applied = self._report()
+                self.applied_seq += 1
+
+    def _stream(self) -> None:
+        u = self._usbcam
+        dev = self._find_device()
+        transport = self._transport_factory(dev)
+        cam = u.ToupTekCamera(transport, self.model)
+        try:
+            cam.handshake()
+            with self._ctrl_lock:
+                want = self._want
+                gain = self._gain_want
+            start_s = u.exposure_seconds(want[0]) if want and want[0] is not None else 0.1
+            cam.configure(self.mode, start_s, gain)
+            self.black_dn = None
+            cam.start()
+            self.cam = cam
+            w, h = self.mode.delivered
+            self.readback = {"camera": self.model.name, "sensor": self.model.sensor, "size": f"{w}x{h}",
+                             "mode": self.mode.note, "fourcc": "Bayer 8-bit", "backend": "libusb (user space)",
+                             "delivery": "demosaiced in MicroTopos", "usb": dev.path}
+            _log.info("camera %s opened at %s: %s", self.model.name, dev.path, self.readback)
+            self._measure_black(cam)
+            self._apply_now()
+            self.error = None
+            self._skip = u.FIRST_FRAMES_DROPPED
+            t0, n, last = time.perf_counter(), 0, time.perf_counter()
+            n_total = 0  # frames delivered since the camera opened: the recording's frame number (n is the fps count)
+            while self._running:
+                if self._apply_pending:
+                    self._apply_now()
+                raw = cam.next_frame(0.1)
+                self.frames_broken = cam.assembler.broken
+                if raw is None:
+                    if time.perf_counter() - last > self.NO_FRAME_S + cam.frame_period_s:
+                        raise u.UsbCameraError(f"no frames from {self.model.name} for "
+                                               f"{time.perf_counter() - last:.0f} s (check the USB cable)")
+                    continue
+                last = time.perf_counter()
+                if self._skip > 0:
+                    self._skip -= 1
+                    continue
+                if self._auto:
+                    self._auto_step(raw)
+                frame = u.to_bgr(raw, self.model)
+                n_total += 1
+                wr = self.rec_writer  # read once: Stop on the GUI thread may clear it meanwhile
+                if self.recording and wr is not None:
+                    try:
+                        wr.add(frame, n_total, time.perf_counter() - self.rec_t0)
+                    except Exception as e:  # noqa: BLE001 - a full disk must not stop the live view
+                        if not (wr.closed and wr.error is None):
+                            self.rec_error = str(e)
+                            self.stop_recording()
+                            self.rec_error = str(e)
+                self._publish(frame)
+                n += 1
+                dt = time.perf_counter() - t0
+                if dt > 1.0:
+                    self.fps, t0, n = n / dt, time.perf_counter(), 0
+        finally:
+            self.cam = None
+            try:
+                cam.stop()
+            except Exception as e:  # noqa: BLE001 - an unplugged camera cannot be told to stop
+                _log.debug("stopping %s: %s", self.model.name, e)
+            transport.close()
+
+    def _run(self):
+        self.recording = False
+        self.rec_writer = None
+        u = self._usbcam
+        while self._running:
+            try:
+                self._stream()
+            except Exception as e:  # noqa: BLE001 - USB errors of every kind: report, then try to reconnect
+                self.error = str(e) if isinstance(e, u.UsbCameraError) else f"USB error: {e}; reconnecting"
+                _log.warning("camera %s: %s", self.model.name, self.error)
+                if isinstance(e, u.UsbCameraError) and ("permission" in str(e) or "driver" in str(e)):
+                    break  # waiting will not help: the message says what to do
+                end = time.perf_counter() + self.RECONNECT_WAIT_S
+                while self._running and time.perf_counter() < end:
+                    time.sleep(0.05)
+        if self.rec_writer is not None:
+            self.stop_recording()
+
+
+def make_camera_source(info: CameraInfo, width: int, height: int, fps: int = 25, gain: float = 1.0) -> CameraSource:
+    """The frame source for a listed camera: libusb-driven cameras get UsbCameraSource, all others CameraSource."""
+    if info.usb is not None:
+        return UsbCameraSource(info, width, height, fps, gain=gain)
+    return CameraSource(info, width, height, fps)
 
 
 class SimulatorSource(FrameSource):

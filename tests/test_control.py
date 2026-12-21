@@ -123,6 +123,22 @@ def test_export_refuses_an_existing_mask_or_sidecar(window, qapp, tmp_path):
     assert not p.exists() and (tmp_path / "h.json").read_text(encoding="utf-8") == "keep me"
 
 
+def test_export_tiff_over_the_socket_writes_the_height_map(window, qapp, tmp_path):
+    """`microtopos-ctl export tiff` (the name the socket offers) writes the selected map as 32-bit float, values and
+    invalid pixels (NaN) as they are."""
+    import numpy as np
+    import tifffile
+
+    h = np.arange(12, dtype=np.float32).reshape(3, 4) * 1.5 - 4.0
+    h[1, 2] = np.nan
+    window.result = {"label": "#1", "sl_surface": h, "um_per_px": 0.5, "z_unit": "um",
+                     "objective": "10x / 0.25", "z_status": "NOMINAL"}
+    p = tmp_path / "h.tif"
+    r = _ask(qapp, {"cmd": "export", "fmt": "tiff", "path": str(p)})
+    assert r["ok"], r
+    np.testing.assert_array_equal(tifffile.imread(p), h)
+
+
 def test_stepped_settings_over_the_socket(window, qapp):
     """Stepped sweeps, divisions and a typed knob scale are set and read back; a typed scale is an ESTIMATE."""
     r = _ask(qapp, {"cmd": "stepped", "on": True, "divisions": 3, "knob_um": 9.5})
@@ -131,6 +147,10 @@ def test_stepped_settings_over_the_socket(window, qapp):
     assert res["stepped"] and res["divisions"] == 3 and res["knob_um_per_div"] == 9.5
     assert res["knob_status"] == "ESTIMATED" and window.chk_stepped.isChecked()
     assert "Step 28.5 µm" in res["knob_label"]
+    r = _ask(qapp, {"cmd": "stepped", "travel_mm": 0.305})
+    assert r["ok"] and r["result"]["dial_travel_mm"] == pytest.approx(0.305)
+    assert window.sp_travel.value() == pytest.approx(0.305)
+    assert not _ask(qapp, {"cmd": "stepped", "travel_mm": -1})["ok"]
     assert not _ask(qapp, {"cmd": "stepped", "divisions": 0})["ok"]
     assert not _ask(qapp, {"cmd": "calibrate-knob", "reference_um": 100})["ok"]  # no stepped result selected
 

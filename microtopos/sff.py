@@ -225,6 +225,49 @@ def find_plateaus(frames, min_still: int = PLATEAU_MIN_STILL) -> Plateaus:
     return Plateaus(runs, d1 / thr, noise, moves)
 
 
+def place_unseen_stops(runs: list[tuple[int, int]], positions, n_stops: int) -> np.ndarray:
+    """Stop number (0 .. n_stops - 1) of each pause of a stepped sweep whose total number of stops is known (from a
+    dial indicator's travel).
+
+    The pauses found in the images (sff.find_plateaus) need not be the stops made: where nothing in the view is near
+    focus a turn changes the images too little, so the pauses on either side merge into one long still run or none
+    is found at all; and a noise spike can split one pause in two. The capture times say how many stops each
+    stretch held. With T the typical stop-and-turn cycle (the median time from the start of one pause to the start of
+    the next), the time before the first pause holds about t / T stops, the time from one pause to the next t / T
+    steps, the time after the last pause (less one cycle for the pause itself) t / T - 1. The stop numbers are the
+    non-decreasing integers, ending at n_stops - 1 or below, whose steps match those times best in least squares
+    (dynamic programming over pauses and stop numbers); two pauses get the same number when the second came about
+    half a cycle or less after the first. Stops before the first pause or after the last shift every pause alike
+    and leave the relief unchanged; a stop placed in the wrong gap between pauses changes the heights across that
+    gap by one step. `positions` is the capture time of each frame in any unit (camera frame numbers).
+    """
+    p = len(runs)
+    if p < 2 or n_stops < 1:
+        return np.arange(p)
+    pos = np.asarray(positions, np.float64)
+    starts = np.array([pos[a] for a, _ in runs])
+    cycle = float(np.median(np.diff(starts)))
+    if not cycle > 0:
+        return np.arange(p)
+    gaps = np.diff(starts) / cycle
+    head = (starts[0] - pos[0]) / cycle
+    tail = max((pos[-1] - starts[-1]) / cycle - 1.0, 0.0)
+    s = np.arange(n_stops)
+    cost = (head - s) ** 2
+    back = np.zeros((p, n_stops), int)
+    for k, g in enumerate(gaps, start=1):
+        step = s[:, None] - s[None, :]  # [new, previous]
+        total = np.where(step >= 0, cost[None, :] + (g - step) ** 2, np.inf)
+        back[k] = np.argmin(total, axis=1)
+        cost = total[s, back[k]]
+    cost = cost + (tail - (n_stops - 1 - s)) ** 2
+    out = np.empty(p, int)
+    out[-1] = int(np.argmin(cost))
+    for k in range(p - 1, 0, -1):
+        out[k - 1] = back[k, out[k]]
+    return out
+
+
 def drop_pauses(tiles: np.ndarray, rel: float = 0.25) -> np.ndarray:
     """Indices to keep when z is unknown: consecutive frames whose tile vectors barely change are a pause."""
     v = np.log(tiles + 1e-6)

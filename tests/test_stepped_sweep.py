@@ -84,6 +84,69 @@ def test_a_continuous_sweep_is_refused_as_stepped():
         zstack.reconstruct_stepped(frames, 1.0, obj, obj.nominal_um_per_px(frames[0].shape[1]), z_sign=1)
 
 
+UNSEEN = 3  # stops in the middle of the sweep that leave no trace in the images
+
+
+@functools.cache
+def _sweep_with_unseen_stops(seed: int = 22, objective: str = "10x / 0.25"):
+    """A stepped sweep in which UNSEEN consecutive stops in the middle of the relief change nothing in the images
+    (the focus moves, the picture does not: nothing there is near focus at a high magnification). The camera keeps
+    showing the last pause before them, so those pauses merge into one long still run; the true z goes on."""
+    obj = resolve(objective, objset=BUILTIN)
+    sim = SpecimenSimulator(seed, obj)
+    zs, pid, step = sim.stepped_trajectory(pause=(6, 8), turn=(1, 2))
+    n_stops = int(pid.max()) + 1
+    k0 = n_stops // 2
+    frozen_z = zs[pid == k0 - 1][0]
+    shown = np.where((pid >= k0) & (pid < k0 + UNSEEN) | ((pid == -1) & (np.arange(len(pid)) > np.argmax(pid == k0 - 1))
+                                                          & (np.arange(len(pid)) < np.argmax(pid == k0 + UNSEEN))),
+                     frozen_z, zs)
+    frames = []
+    for z in shown:
+        sim.focus_z_um = float(z)
+        frames.append(bgr_to_luma(sim.render()[0]))
+    return obj, sim, zs, pid, step, frames, n_stops, (float(zs[pid == k0][0]), float(zs[pid == k0 + UNSEEN - 1][0]))
+
+
+def test_dial_travel_puts_back_the_stops_nothing_showed():
+    """Given the dial travel, every pause gets its true stop number although UNSEEN stops left no pause in the images
+    (they are placed where the sweep spent the time for them), and the heights match the truth on both sides of
+    them: slope 1 +/- 5 %. Without the travel the stops above the gap are UNSEEN steps short: the same check fails."""
+    obj, sim, _, pid, step, frames, n_stops, (z_lo, z_hi) = _sweep_with_unseen_stops()
+    um = obj.nominal_um_per_px(frames[0].shape[1])
+    res = zstack.reconstruct_stepped(frames, step, obj, um, z_sign=1, travel_um=(n_stops - 1) * step,
+                                     positions=np.arange(len(frames)) * 4)
+    true_stop = [int(pid[a]) for a, _ in res["stepped_pauses"]]
+    assert res["stepped_stops"] == true_stop
+    assert any("stops were not (nothing in focus" in w for w in res["warnings"]), res["warnings"]
+
+    def slope_off_the_gap(r):
+        _, gt = sim.truth_patch()
+        h = r["height"]
+        g = cv2.resize(gt, (h.shape[1], h.shape[0]), interpolation=cv2.INTER_AREA)
+        seen = (g < z_lo - obj.dof_um) | (g > z_hi + obj.dof_um)  # pixels whose focus the camera did show
+        v = np.isfinite(h) & seen
+        v[:16] = v[-16:] = False
+        v[:, :16] = v[:, -16:] = False
+        assert (g[v] < z_lo).sum() > 500 and (g[v] > z_hi).sum() > 500  # relief on both sides of the unseen stops
+        return float(np.polyfit(g[v], h[v], 1)[0])
+
+    assert abs(slope_off_the_gap(res) - 1) <= 0.05
+    blind = zstack.reconstruct_stepped(frames, step, obj, um, z_sign=1)
+    assert abs(slope_off_the_gap(blind) - 1) > 0.05
+
+
+def test_a_dial_travel_that_does_not_fit_the_pauses_is_not_used():
+    """A travel too short for the pauses seen (most of them would have to be split pauses) is not applied: one step
+    per pause, as without it, and the result says why; a travel that is not a whole number of steps is flagged."""
+    obj, _, _, _, step, frames, _, _ = _sweep_with_unseen_stops()
+    um = obj.nominal_um_per_px(frames[0].shape[1])
+    res = zstack.reconstruct_stepped(frames, step, obj, um, z_sign=1, travel_um=10.4 * step)
+    assert res["stepped_stops"] == list(range(len(res["stepped_pauses"])))
+    assert any("does not fit the" in w and "It was not used" in w for w in res["warnings"]), res["warnings"]
+    assert any("not a whole number" in w for w in res["warnings"])
+
+
 # ------------------------------------------------------------------------------------------------ the GUI path
 @pytest.fixture
 def window(tmp_path, monkeypatch):
@@ -163,6 +226,40 @@ def test_gui_reconstructs_a_stepped_capture_and_the_knob_calibration_rescales_it
     h_after = np.nanmedian(np.abs(r2["height"] - np.nanmedian(r2["height"])))
     assert h_after / h_before == pytest.approx(1.25, rel=1e-3)
     assert r2["z_status"] == "CALIBRATED" and r2["z_step_um"] == pytest.approx(2 * knob * 1.25)
+
+
+def test_gui_dial_travel_reaches_the_reconstruction_and_is_cleared_by_the_next_capture(window):
+    """The 'Dial travel' box (or microtopos-ctl stepped --travel-mm) is used by the next reconstruction of a stepped
+    capture: the stops nothing showed are put back and the heights match the truth across them; Start Z capture
+    clears the box, so a travel never carries into the next sweep."""
+    from microtopos.live import SweepCapture
+
+    app, w = window
+    obj, sim, _, _, step, frames, n_stops, (z_lo, z_hi) = _sweep_with_unseen_stops()
+    w.cmb_obj.setCurrentText(obj.name)
+    w.sp_step_div.setValue(1)
+    w.sp_knob.setValue(round(step, 3))
+    w._knob_edited()
+    w.chk_stepped.setChecked(True)
+    w.sp_travel.setValue((n_stops - 1) * round(step, 3) / 1000.0)
+    cap = SweepCapture(frames, None, (0.0, 0.0), obj.name, frames[0].shape, True, 1.0, manual=True,
+                       seqs=list(range(0, 4 * len(frames), 4)), optics=obj)
+    w._reconstruct(cap)
+    assert _wait(app, lambda: w.result is not None and not w.jobs), w.recent_messages
+    r = w.result
+    assert r["z_travel_um"] == pytest.approx(w.sp_travel.value() * 1000.0)  # the box keeps 1 µm, finer than a dial
+    assert abs(r["z_travel_um"] - (n_stops - 1) * step) < 0.5
+    assert "dial travel" in r["z_source"]
+    _, gt = sim.truth_patch()
+    h = r["height"]
+    g = cv2.resize(gt, (h.shape[1], h.shape[0]), interpolation=cv2.INTER_AREA)
+    v = np.isfinite(h) & ((g < z_lo - obj.dof_um) | (g > z_hi + obj.dof_um))
+    v[:16] = v[-16:] = False
+    v[:, :16] = v[:, -16:] = False
+    assert abs(float(np.polyfit(g[v], h[v], 1)[0]) - 1) <= 0.05
+    w._toggle_manual()  # Start Z capture
+    assert w.sp_travel.value() == 0
+    w._toggle_manual()
 
 
 def _cap(frames, obj, *, manual, completeness):

@@ -80,6 +80,7 @@ from ..camera import (
     SimulatorSource,
     camera_modes,
     list_cameras,
+    make_camera_source,
     opencv_threads,
     pick_resolution,
 )
@@ -1044,6 +1045,24 @@ class MainWindow(QMainWindow):
         exp.addWidget(self.sl_exp, 1)
         exp.addWidget(self.lbl_exp)
         exp.addWidget(self.btn_autoexp_once)
+        # analog gain, for cameras whose gain can be set (UsbCameraSource.gain_range); hidden for the others
+        self.gain_row = QWidget()
+        gain_lay = QHBoxLayout(self.gain_row)
+        gain_lay.setContentsMargins(0, 0, 0, 0)
+        self.sp_gain = QDoubleSpinBox()
+        self.sp_gain.setRange(1.0, 15.75)
+        self.sp_gain.setSingleStep(0.125)
+        self.sp_gain.setDecimals(3)
+        self.sp_gain.setSuffix(" ×")
+        self.sp_gain.setValue(float(self.settings.value("camera_gain", 1.0)))
+        self.sp_gain.setToolTip("Sensor analog gain. Raises signal and noise alike: prefer a longer exposure, and "
+                                "use gain when the exposure would make the frame rate too low for sweeps.")
+        self.sp_gain.valueChanged.connect(self._apply_gain)
+        gain_label = QLabel("&Gain")
+        gain_label.setBuddy(self.sp_gain)
+        gain_lay.addWidget(gain_label)
+        gain_lay.addWidget(self.sp_gain, 1)
+        self.gain_row.setVisible(False)
         self.sp_rot = QDoubleSpinBox()
         self.sp_rot.setRange(-180.0, 180.0)
         self.sp_rot.setSingleStep(0.5)
@@ -1155,6 +1174,7 @@ class MainWindow(QMainWindow):
         options.setContentsMargins(0, 0, 0, 0)
         options.addWidget(self.chk_autoexp)
         options.addLayout(exp)
+        options.addWidget(self.gain_row)
         options.addWidget(self.chk_linear)
         options.addWidget(self.btn_measure_resp)
         options.addWidget(self.btn_measure_ro)
@@ -1491,6 +1511,16 @@ class MainWindow(QMainWindow):
                                     "field per step is a good choice (shown below).")
         self.sp_step_div.valueChanged.connect(lambda v: (self.settings.setValue("z/step_divisions", v),
                                                          self._refresh_checklist()))
+        self.sp_travel = QDoubleSpinBox()
+        self.sp_travel.setRange(0.0, 50.0)
+        self.sp_travel.setDecimals(3)
+        self.sp_travel.setSingleStep(0.01)
+        self.sp_travel.setSuffix(" mm")
+        self.sp_travel.setSpecialValueText("not given")
+        self.sp_travel.setToolTip("Stepped sweeps with a dial indicator on the stage: the dial reading at Finish Z "
+                                  "capture minus the reading at Start, then Reconstruct last sweep. It fixes how "
+                                  "many stops were made, so stops that left no pause in the images (nothing in focus "
+                                  "between two surfaces) are still counted. Cleared when the next Z capture starts.")
         self.sp_knob = QDoubleSpinBox()
         self.sp_knob.setRange(0.0, 1000.0)
         self.sp_knob.setDecimals(3)
@@ -1512,6 +1542,7 @@ class MainWindow(QMainWindow):
         f.addRow("Sweep direction", self.cmb_dir)
         f.addRow(self.chk_stepped)
         f.addRow("Step", self.sp_step_div)
+        f.addRow("Dial travel", self.sp_travel)
         f.addRow("Knob per division", self.sp_knob)
         return section("5. Z scale", f, self.lbl_knob, self.btn_knob_cal, self.btn_z_travel, self.btn_z_ruler,
                        self.btn_z_clear, self.lbl_z,
@@ -1757,7 +1788,8 @@ class MainWindow(QMainWindow):
         # prefer a microscope camera over a laptop webcam
         pick = 1 if self.replay else 0
         for i, c in enumerate(self.cameras, 1):
-            if not self.simulator_only and ("okular" in c.name.lower() or "microscope" in c.name.lower()):
+            if not self.simulator_only and (c.usb is not None or "okular" in c.name.lower()
+                                            or "microscope" in c.name.lower()):
                 pick = i
         self.cmb_source.setCurrentIndex(pick)
         self.cmb_source.blockSignals(False)
@@ -1804,7 +1836,7 @@ class MainWindow(QMainWindow):
             self.cmb_res.blockSignals(False)
             w, h = (int(v) for v in self.cmb_res.currentText().split("x"))
             self.sim_source = None
-            self.source = CameraSource(info, w, h, 25)
+            self.source = make_camera_source(info, w, h, 25, gain=self.sp_gain.value())
         self.source.start()
         self._source_idx = idx
         self.engine.set_source(self.source)
@@ -1821,13 +1853,20 @@ class MainWindow(QMainWindow):
         if isinstance(self.source, CameraSource):
             rng = self.source.exposure_range()
             if rng:  # use the device's own limits (the defaults are the Bresser's)
-                v = self.sl_exp.value()
+                # the saved exposure, not the slider's: the slider has already clipped it to the previous range
+                v = int(self.settings.value("exposure", self.sl_exp.value()))
                 self.sl_exp.blockSignals(True)
                 self.sl_exp.setRange(*rng)
                 self.sl_exp.setValue(int(np.clip(v, *rng)))
                 self.sl_exp.blockSignals(False)
                 self.lbl_exp.setText(f"{self.sl_exp.value() / 10:.1f} ms")
         self.btn_autoexp_once.setEnabled(isinstance(self.source, CameraSource))
+        gain_range = getattr(self.source, "gain_range", None)
+        self.gain_row.setVisible(gain_range is not None)
+        if gain_range is not None:
+            self.sp_gain.blockSignals(True)
+            self.sp_gain.setRange(*gain_range())
+            self.sp_gain.blockSignals(False)
         self.demo_box.setVisible(self.sim_source is not None)
         self.camera_mode.setVisible(isinstance(self.source, CameraSource))  # only a physical camera has selectable modes
         self.replay_widget.setVisible(isinstance(self.source, ReplaySource))
@@ -2204,6 +2243,11 @@ class MainWindow(QMainWindow):
             self._show_readback()
         self.engine._corrector_key = None
 
+    def _apply_gain(self, value: float):
+        self.settings.setValue("camera_gain", float(value))
+        if hasattr(self.source, "set_gain"):
+            self.source.set_gain(float(value))  # the capture thread applies it; the readback follows
+
     def _show_readback(self):
         if isinstance(self.source, CameraSource):
             rb = dict(self.source.readback)
@@ -2281,6 +2325,7 @@ class MainWindow(QMainWindow):
         if self.engine.sm.override == Override.Z:
             self.cmb_override.setCurrentText(Override.AUTO.value)
         else:
+            self.sp_travel.setValue(0.0)  # the dial travel belongs to one sweep: never carry it into the next
             self.cmb_override.setCurrentText(Override.Z.value)
             self.notify("Capturing: turn the fine focus through the surface, then press Space.")
 
@@ -2476,8 +2521,8 @@ class MainWindow(QMainWindow):
         new_sign = DIRECTIONS[direction]
         old_sign = r.get("z_sign") or 1
         old_scale = r.get("z_um_per_frame_used") or 1.0  # current µm (or frames) per source frame
-        if travel_um > 0:
-            new_scale, unit, stat = travel_um / span, units.UM, CalStatus.CALIBRATED.value
+        if travel_um > 0:  # an even knob speed is assumed, not measured: an estimate, whatever instrument read the travel
+            new_scale, unit, stat = travel_um / span, units.UM, CalStatus.ESTIMATED.value
         else:
             new_scale, unit, stat = 1.0, units.FRAMES, CalStatus.NOMINAL.value
         factor = (new_scale / old_scale) * ((new_sign or 1) / old_sign)
@@ -3112,11 +3157,14 @@ class MainWindow(QMainWindow):
                 return
             div = self.sp_step_div.value()
             step = div * knob_um
+            travel = self.sp_travel.value() * 1000.0 or None
             meta.update(z_status=knob_status, z_knob_um_per_div=knob_um,
-                        z_source=f"stepped sweep, {div} division(s) of {knob_um:g} µm ({knob_src})")
+                        z_source=f"stepped sweep, {div} division(s) of {knob_um:g} µm ({knob_src})"
+                                 + (f", dial travel {travel:g} µm" if travel else ""))
             job = Job(_stepped_job, cap.frames, step, obj, um, label="Reconstruction", z_sign=sign, settings=st,
                       color_frames=cap.color_frames, lateral_ca=cap.lateral_ca,
-                      step_source=f"{div} div x {knob_um:g} µm/div, {knob_status.lower()}")
+                      step_source=f"{div} div x {knob_um:g} µm/div, {knob_status.lower()}", travel_um=travel,
+                      positions=cap.seqs or None)
         else:
             job = Job(_reconstruct_job, cap.frames, z, obj, um, unit, zcal, st, label="Reconstruction",
                       sample_pos=sample_pos, z_sign=sign if z is None else None, color_frames=cap.color_frames,

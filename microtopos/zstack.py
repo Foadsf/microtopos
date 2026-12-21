@@ -16,6 +16,7 @@ Z coordinates
 from __future__ import annotations
 
 import datetime
+import logging
 import math
 import os
 import sys
@@ -31,6 +32,8 @@ from .calibration import bgr_to_rgb_u8
 from .focus import focus_map, tile_scores
 from .optics import Objective
 from .registration import RegistrationCancelled, register_sweep, warp_scale_shift, warp_support, warp_to_reference
+
+_log = logging.getLogger(__name__)
 
 
 class Cancelled(Exception):
@@ -492,12 +495,14 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
 
 
 STEPPED_MIN_PAUSES = 7  # the depth fit needs this many z positions (reconstruct's own floor)
+STEPPED_MAX_SPLIT_FRACTION = 0.1  # more pauses than this taken as split ones: the dial travel does not fit, unused
+STEPPED_TRAVEL_TOLERANCE = 0.3  # steps: a dial travel further than this from a whole number of steps is flagged
 
 
 def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
                         z_sign: int | None = None, settings: ZSettings | None = None, progress=None, cancelled=None,
                         color_frames: list[np.ndarray] | None = None, min_still: int = sff.PLATEAU_MIN_STILL,
-                        step_source: str = "") -> dict:
+                        step_source: str = "", travel_um: float | None = None, positions=None) -> dict:
     """A stepped hand sweep: the user turns the fine focus by the same number of scale divisions, lets go, waits, and
     turns again. Each pause (sff.find_plateaus) is one z position, `step_um` apart (the knob's µm per division times
     the divisions per step), so the heights do not depend on how fast or evenly the knob was turned.
@@ -507,6 +512,12 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
     later z by one step, which moves the whole relief but does not change it; a turn that is not the stated size
     changes the scale of everything above it, and nothing in the images can tell. z_sign: +1 the focal plane moved up
     (toward the objective), -1 down, None unknown (the relief may be inverted; the result says so).
+
+    travel_um: the sweep's travel read on a dial indicator (reading at Finish minus at Start), or None. It fixes the
+    number of stops, travel / step + 1; stops that left no pause in the images (nothing in focus, usually between two
+    surfaces at a high magnification) are put back where the sweep spent the time for them (sff.place_unseen_stops),
+    so the pauses on both sides keep their true distance. positions: capture time of each frame (camera frame
+    numbers), for those durations; default the frame index.
     """
     if not (step_um > 0 and math.isfinite(step_um)):
         raise ValueError("the step must be a positive number of µm")
@@ -526,18 +537,57 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
 
     avg = [mean_of(frames, a, b) for a, b in pl.runs]
     avg_c = [mean_of(color_frames, a, b) for a, b in pl.runs] if color_frames is not None else None
-    z = np.arange(len(avg), dtype=np.float64) * step_um * (z_sign or 1)
+    pos = np.arange(len(frames), dtype=np.float64) if positions is None else np.asarray(positions, np.float64)
+    if len(pos) != len(frames):
+        raise ValueError(f"{len(pos)} positions for {len(frames)} frames")
+    stop_warn = []
+    if travel_um is not None:
+        if not (travel_um > 0 and math.isfinite(travel_um)):
+            raise ValueError("the dial travel must be a positive number of µm")
+        n_steps = travel_um / step_um
+        n_stops = round(n_steps) + 1
+        if abs(n_steps - round(n_steps)) > STEPPED_TRAVEL_TOLERANCE:
+            stop_warn.append(f"The dial travel {travel_um:g} µm is {n_steps:.2f} steps of {step_um:g} µm, not a whole "
+                             "number: a stop was not the stated size, or the travel was misread.")
+        stops = sff.place_unseen_stops(pl.runs, pos, n_stops)
+        shared = int(np.sum(np.diff(stops) == 0))
+        unseen = n_stops - len(np.unique(stops))
+        if shared > max(1, STEPPED_MAX_SPLIT_FRACTION * len(pl.runs)):
+            stop_warn.append(f"The dial travel {travel_um:g} µm ({n_stops} stops of {step_um:g} µm) does not fit the "
+                             f"{len(pl.runs)} pauses seen: {shared} of them would have to be one stop split in two. "
+                             "It was not used; heights take one step per pause. Check the dial reading and the step.")
+            stops = np.arange(len(pl.runs))
+            shared = unseen = 0
+        if unseen:
+            stop_warn.append(f"Dial travel {travel_um:g} µm = {n_stops} stops of {step_um:g} µm; {len(pl.runs)} "
+                             f"pauses were seen and {unseen} stops were not (nothing in focus there to show them). "
+                             "Those were put where the sweep spent the time for them; each one put in the wrong gap "
+                             "between two pauses changes the heights across that gap by one step.")
+        if shared:
+            stop_warn.append(f"{shared} pause(s) came sooner after the previous one than a turn takes and were "
+                             "taken as one stop split in two.")
+    else:
+        stops = np.arange(len(pl.runs))
+    z = stops.astype(np.float64) * step_um * (z_sign or 1)
+    _log.info("stepped sweep: %d pauses at frames %s (positions %s), stops %s, step %g um, travel %s",
+              len(pl.runs), [list(p) for p in pl.runs], [float(pos[a]) for a, _ in pl.runs], stops.tolist(), step_um,
+              travel_um)
     r = reconstruct(avg, z, objective, um_per_px, units.UM, settings=settings, progress=progress,
                     cancelled=cancelled, color_frames=avg_c)
     warn = [f"Stepped sweep: {len(pl.runs)} pauses found in {len(frames)} frames, taken as {step_um:g} µm apart"
-            + (f" ({step_source})" if step_source else "") + ". If you turned the knob a different number of times, "
-            "pauses were missed (far out of focus this only shifts the relief) or a turn was not the stated size."]
+            + (f" ({step_source})" if step_source else "") + ". "
+            + (f"Stops numbered with the dial travel ({travel_um:g} µm)." if travel_um is not None else
+               "If you turned the knob a different number of times, pauses were missed (between two surfaces this "
+               "changes the step between them; give the dial travel) or a turn was not the stated size.")]
+    warn += stop_warn
     if z_sign is None:
         warn.append("Sweep direction unknown: the relief may be inverted. State the direction (Z scale step).")
     used = [pl.runs[i] for i in r["frame_indices"]]
     return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
             "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
-            "stepped_pauses": [list(p) for p in pl.runs], "frames_in": len(frames),
+            "stepped_pauses": [list(p) for p in pl.runs], "stepped_stops": stops.tolist(),
+            "stepped_pause_positions": [float(pos[a]) for a, _ in pl.runs], "z_travel_um": travel_um,
+            "frames_in": len(frames),
             "frame_indices": [a for a, _ in used]}
 
 

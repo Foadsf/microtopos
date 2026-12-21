@@ -10,6 +10,9 @@ hidden += collect_submodules("OpenGL") + collect_submodules("skimage")
 hidden += collect_submodules("serial")  # Grbl stage driver; the platform-specific list_ports_* modules load by name
 datas = collect_data_files("pyqtgraph", excludes=["**/examples/**"]) + collect_data_files("skimage")
 datas.append((str(Path(SPECPATH).parent / "microtopos" / "gui" / "icons"), "microtopos/gui/icons"))
+# USB cameras MicroTopos drives itself (usbcam.py, imported on first use): python-libusb1, and the libusb build that
+# libusb-package ships (its own PyInstaller hook bundles the library), so no system libusb is needed on any platform
+hidden += ["usb1", "libusb_package"]
 
 a = Analysis(
     ["entry.py"],

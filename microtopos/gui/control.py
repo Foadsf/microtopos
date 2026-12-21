@@ -275,10 +275,16 @@ class ControlServer(QObject):
         self.w._apply_result_z(r, float(travel_um), label, bool(keep))
         return {"result": r.get("label"), "travel_um": float(travel_um), "direction": label, "keep": bool(keep)}
 
-    def cmd_stepped(self, on: bool | None = None, divisions: int | None = None, knob_um: float | None = None):
-        """Stepped sweeps on/off, divisions per step, and a typed knob scale (µm per division; ESTIMATED). Returns the
-        settings and the knob's status and source."""
+    def cmd_stepped(self, on: bool | None = None, divisions: int | None = None, knob_um: float | None = None,
+                    travel_mm: float | None = None):
+        """Stepped sweeps on/off, divisions per step, a typed knob scale (µm per division; ESTIMATED), and the last
+        sweep's dial travel in mm (0 = not given; used by the next Reconstruct last sweep). Returns the settings and
+        the knob's status and source."""
         w = self.w
+        if travel_mm is not None:
+            if not 0 <= float(travel_mm) <= w.sp_travel.maximum():
+                return False, f"travel_mm must be 0..{w.sp_travel.maximum():g} (0 = not given)"
+            w.sp_travel.setValue(float(travel_mm))
         if divisions is not None:
             if not 1 <= int(divisions) <= 200:
                 return False, "divisions must be 1..200"
@@ -292,6 +298,7 @@ class ControlServer(QObject):
             w.chk_stepped.setChecked(bool(on))
         um, status, src = w.knob()
         return {"stepped": w.chk_stepped.isChecked(), "divisions": w.sp_step_div.value(), "knob_um_per_div": um,
+                "dial_travel_mm": w.sp_travel.value() or None,
                 "knob_status": status, "knob_source": src, "knob_label": w.lbl_knob.text()}
 
     def cmd_step_height(self, a: list, b: list, result: str | None = None):
@@ -360,7 +367,8 @@ class ControlServer(QObject):
         if not p.parent.is_dir():
             return False, f"folder {p.parent} does not exist"
         title, what, invalid = kinds[fmt]
-        paths = self.w._export(fmt, title, p.name, "", what, invalid, path=str(p), overwrite=False)
+        writer_fmt = {"tiff": "tif"}.get(fmt, fmt)  # export.export_height's name for the format
+        paths = self.w._export(writer_fmt, title, p.name, "", what, invalid, path=str(p), overwrite=False)
         if not paths:
             return False, "nothing written (no result selected, or the write failed: see recent_messages)"
         return {"written": [str(x) for x in paths]}
@@ -377,6 +385,29 @@ class ControlServer(QObject):
             w.sl_exp.setValue(int(value))
             w._apply_exposure()
         return {"auto": w.chk_autoexp.isChecked(), "value": w.sl_exp.value()}
+
+    def cmd_size(self, size: str):
+        """Capture size 'WxH' of the current camera, as the Capture size list (the camera reopens at that size)."""
+        w = self.w
+        sizes = [w.cmb_res.itemText(i) for i in range(w.cmb_res.count())]
+        if w.camera_mode.isHidden():
+            return False, "the current source has no capture sizes"
+        if size not in sizes:
+            return False, f"size must be one of {sizes}"
+        w.cmb_res.setCurrentText(size)  # currentIndexChanged reopens the camera at that size
+        return {"size": w.cmb_res.currentText()}
+
+    def cmd_gain(self, value: float):
+        """Analog gain (1..15.75) of a camera whose gain can be set; as the Gain box in Advanced camera settings."""
+        w = self.w
+        rng = getattr(w.source, "gain_range", None)
+        if rng is None:
+            return False, "the current source has no settable gain"
+        lo, hi = rng()
+        if not lo <= float(value) <= hi:
+            return False, f"gain must be within {lo}..{hi}"
+        w.sp_gain.setValue(float(value))  # valueChanged applies it and stores the setting
+        return {"gain": w.sp_gain.value()}
 
     def cmd_screenshot(self, path: str):
         """Render the window itself to a PNG (no desktop capture, works on any display)."""

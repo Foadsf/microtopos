@@ -999,6 +999,11 @@ class LiveEngine:
         simulated = _is_simulated(truth)
         for ev in events:
             if ev.kind == "sweep_started":
+                if self._held is not None and ev.detail.get("manual"):
+                    # Start Z capture begins a new capture: the earlier, incomplete movement goes its own way
+                    held, self._held = self._held, None
+                    self.log("manual capture started: the earlier incomplete focus movement is not part of it", seq)
+                    self._emit(held[0], held[1], held[2], held[4], held[5], held[6], mosaic_generation=held[8])
                 if self._held is not None:  # focusing resumed soon after an incomplete sweep: continue it
                     self._buf, self._sweep_pose, self._n_preroll = self._held[:3]
                     self._sweep_simulated = self._held[5]

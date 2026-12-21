@@ -149,6 +149,8 @@ def camera_window_factory(monkeypatch, tmp_path):
     cam = CameraInfo(4, "MikrOkularFullHD: MikrOkularFul", "/dev/video4")
     monkeypatch.setattr(main_window, "list_cameras", lambda: [cam])
     monkeypatch.setattr(main_window, "CameraSource", _FakeCamera)
+    # the GUI builds its source through camera.make_camera_source, which picks CameraSource for a V4L2 device
+    monkeypatch.setattr(camera, "CameraSource", _FakeCamera)
     _FakeCamera.requested = []
     made = []
 

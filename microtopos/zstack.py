@@ -495,7 +495,9 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
 
 
 STEPPED_MIN_PAUSES = 7  # the depth fit needs this many z positions (reconstruct's own floor)
-STEPPED_MAX_SPLIT_FRACTION = 0.1  # more pauses than this taken as split ones: the dial travel does not fit, unused
+# more pauses than this taken as one stop split in two although frames show a turn between the halves: the dial
+# travel does not fit and is not used
+STEPPED_MAX_SPLIT_FRACTION = 0.1
 STEPPED_TRAVEL_TOLERANCE = 0.3  # steps: a dial travel further than this from a whole number of steps is flagged
 
 
@@ -550,12 +552,15 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
             stop_warn.append(f"The dial travel {travel_um:g} µm is {n_steps:.2f} steps of {step_um:g} µm, not a whole "
                              "number: a stop was not the stated size, or the travel was misread.")
         stops = sff.place_unseen_stops(pl.runs, pos, n_stops)
-        shared = int(np.sum(np.diff(stops) == 0))
+        same = np.diff(stops) == 0
+        shared = int(np.sum(same))
+        doubtful = int(np.sum(same & ~sff.without_turn(pl.runs, pos)))  # split although frames show a turn between
         unseen = n_stops - len(np.unique(stops))
-        if shared > max(1, STEPPED_MAX_SPLIT_FRACTION * len(pl.runs)):
+        if doubtful > max(1, STEPPED_MAX_SPLIT_FRACTION * len(pl.runs)):
             stop_warn.append(f"The dial travel {travel_um:g} µm ({n_stops} stops of {step_um:g} µm) does not fit the "
-                             f"{len(pl.runs)} pauses seen: {shared} of them would have to be one stop split in two. "
-                             "It was not used; heights take one step per pause. Check the dial reading and the step.")
+                             f"{len(pl.runs)} pauses seen: {doubtful} of them, with turning time between them, would "
+                             "have to be one stop split in two. It was not used; heights take one step per pause. "
+                             "Check the dial reading and the step.")
             stops = np.arange(len(pl.runs))
             shared = unseen = 0
         if unseen:
@@ -565,7 +570,7 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
                              "between two pauses changes the heights across that gap by one step.")
         if shared:
             stop_warn.append(f"{shared} pause(s) came sooner after the previous one than a turn takes and were "
-                             "taken as one stop split in two.")
+                             f"taken as one stop split in two ({shared - doubtful} with no frame between the halves).")
     else:
         stops = np.arange(len(pl.runs))
     z = stops.astype(np.float64) * step_um * (z_sign or 1)
@@ -590,6 +595,44 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
             "frames_in": len(frames),
             "frame_indices": [a for a, _ in used]}
 
+
+
+def reconstruct_marked_stops(stops: list[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
+                             z_sign: int | None = None, settings: ZSettings | None = None, progress=None,
+                             cancelled=None, color_stops: list[np.ndarray] | None = None, step_source: str = "",
+                             travel_um: float | None = None) -> dict:
+    """A stepped hand sweep whose stops the user marked one by one (Enter at each stop, live.LiveEngine.mark_stop):
+    `stops` holds one image per stop (the average of its frames), in order, `step_um` apart. Nothing is detected
+    or guessed: stop k is at z = k * step_um * sign. The dial travel, when given, is only checked: travel / step
+    should be the number of marked stops less one, else the result says that a stop was marked twice or missed,
+    or a turn was not the stated size. z_sign as in reconstruct_stepped."""
+    if not (step_um > 0 and math.isfinite(step_um)):
+        raise ValueError("the step must be a positive number of µm")
+    if z_sign not in (None, 1, -1):
+        raise ValueError("z_sign must be +1, -1 or None")
+    if len(stops) < STEPPED_MIN_PAUSES:
+        raise ValueError(f"{len(stops)} stop(s) were marked; a stepped capture needs at least {STEPPED_MIN_PAUSES}. "
+                         "At each stop let go of the knob and press Enter, then wait for 'Stop captured'.")
+    warn = [f"Stepped capture: {len(stops)} stops marked by hand, taken as {step_um:g} µm apart"
+            + (f" ({step_source})" if step_source else "") + "."]
+    if travel_um is not None:
+        if not (travel_um > 0 and math.isfinite(travel_um)):
+            raise ValueError("the dial travel must be a positive number of µm")
+        n_steps = travel_um / step_um
+        if abs(n_steps - (len(stops) - 1)) > STEPPED_TRAVEL_TOLERANCE:
+            warn.append(f"{len(stops)} stops were marked ({len(stops) - 1} steps), but the dial travel {travel_um:g} "
+                        f"µm is {n_steps:.2f} steps of {step_um:g} µm: a stop was marked twice or missed, or a turn "
+                        "was not the stated size. Heights take one step per marked stop.")
+    if z_sign is None:
+        warn.append("Sweep direction unknown: the relief may be inverted. State the direction (Z scale step).")
+    z = np.arange(len(stops), dtype=np.float64) * step_um * (z_sign or 1)
+    _log.info("stepped capture: %d marked stops, step %g um, travel %s", len(stops), step_um, travel_um)
+    r = reconstruct([np.asarray(f, np.float32) for f in stops], z, objective, um_per_px, units.UM, settings=settings,
+                    progress=progress, cancelled=cancelled, color_frames=color_stops)
+    return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
+            "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
+            "stepped_marked": len(stops), "stepped_stops": list(range(len(stops))), "z_travel_um": travel_um,
+            "frames_in": len(stops)}
 
 # every array of heights a result can hold, scaled together by rescale_heights; height_reconstructed (the height before
 # the GUI's height tools) is among them, so "Reset height tools" restores it in the new scale

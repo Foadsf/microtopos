@@ -50,7 +50,21 @@ class SpecimenSimulator:
         self.stage_x_um = 0.0
         self.stage_y_um = 0.0
         self.focus_z_um = 0.0
+        self.axial_ca_um: tuple[float, float, float] | None = None  # see set_colour_specimen
         self._build_world()
+
+    def set_colour_specimen(self, axial_ca_um: tuple[float, float, float]) -> None:
+        """Render as a raw Bayer colour camera (red at (0,0), blue at (1,1), demosaiced with OpenCV like
+        usbcam.to_bgr) through an objective whose colours focus at different heights: colour c (B, G, R) is sharp
+        when the focus is at the surface height + axial_ca_um[c]. The texture's colour changes across the specimen:
+        on the world's left half it lies mostly in red, on the right half mostly in blue, with weak green
+        everywhere (reflectances 0.15/0.25/1.0 and 1.0/0.25/0.15, B/G/R). The ground-truth height is the surface;
+        no random numbers are drawn here, so the rest of the scene is the same as without colour."""
+        self.axial_ca_um = tuple(float(v) for v in axial_ca_um)
+        t = 0.5 * (1.0 + np.tanh((np.arange(self.world_w, dtype=np.float32) - self.world_w / 2) / 20.0))
+        left, right = np.array([0.15, 0.25, 1.0], np.float32), np.array([1.0, 0.25, 0.15], np.float32)
+        refl = left[:, None] * (1 - t)[None, :] + right[:, None] * t[None, :]  # (3, world_w)
+        self.world_albedo_pf_bgr = [(self.world_albedo_pf * refl[c][None, :]).astype(np.float32) for c in range(3)]
 
     # ------------------------------------------------------------------ world
     def _build_world(self) -> None:
@@ -160,6 +174,9 @@ class SpecimenSimulator:
         shift = (float(r.normal(0, self.tremor_px)), float(r.normal(0, self.tremor_px))) if tremor else (0.0, 0.0)
         scale = 1.0 + self.breathing_per_um * self.focus_z_um if breathing else 1.0
         M = self._matrix(scale, shift, self.stage_x_um, self.stage_y_um)
+        if self.axial_ca_um is not None:
+            return self._render_colour(M, shift, scale, noise, blur), FrameTruth(
+                self.stage_x_um, self.stage_y_um, self.focus_z_um, shift, scale)
         alb = self._sample(self.world_albedo_pf, M)
         if blur:
             z = self._sample(self.world_height_pf, M)
@@ -187,6 +204,29 @@ class SpecimenSimulator:
             _, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
             bgr = cv2.imdecode(enc, cv2.IMREAD_COLOR)
         return bgr, FrameTruth(self.stage_x_um, self.stage_y_um, self.focus_z_um, shift, scale)
+
+    def _render_colour(self, M, shift, scale, noise: bool, blur: bool) -> np.ndarray:
+        """One frame of set_colour_specimen: per colour blur at that colour's focus, sensor noise, the Bayer
+        mosaic of the three planes, and OpenCV's bilinear demosaic."""
+        r = self.rng
+        z = self._sample(self.world_height_pf, M) if blur else None
+        flick = 1.0 + (float(r.normal(0, self.flicker)) if noise else 0.0)
+        planes = []
+        for c in range(3):
+            img = self._sample(self.world_albedo_pf_bgr[c], M)
+            if blur:
+                sig = self.objective.defocus_sigma_um(z + self.axial_ca_um[c] - self.focus_z_um) / self.um_per_px
+                img = _variable_blur(img, sig)
+            img = img * self.vignette * self.gain * flick + self.dark_level
+            if noise:
+                sd = np.sqrt(self.read_noise**2 + self.shot_k * np.maximum(img, 0))
+                img = img + r.normal(0, 1, img.shape).astype(np.float32) * sd
+            planes.append(np.clip(img + 0.5, 0, 255).astype(np.uint8))
+        b, g, rr = planes
+        mosaic = g.copy()
+        mosaic[0::2, 0::2] = rr[0::2, 0::2]
+        mosaic[1::2, 1::2] = b[1::2, 1::2]
+        return cv2.cvtColor(mosaic, cv2.COLOR_BayerBG2BGR)
 
     # ------------------------------------------------------------------ trajectories
     def sweep_trajectory(self, reversal: bool = False, n_frames: int | None = None,

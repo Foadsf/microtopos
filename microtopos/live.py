@@ -26,6 +26,7 @@ from .calibration import (
     bgr_to_luma,
     bgr_to_rgb_u8,
     distortion_for,
+    focus_signal,
     lateral_ca_for,
     radiometric_key,
 )
@@ -57,6 +58,14 @@ HOLD_FRAMES = 50  # ~4 s at 12.5 fps
 # A focus movement is a usable sweep once at least this fraction of the field went blurry -> sharp -> blurry.
 # The live engine, the GUI and the batch tool all decide through this constant (SweepCapture.usable).
 MIN_COMPLETENESS = 0.5
+# A stop marked by the user during a stepped Z capture (LiveEngine.mark_stop): the frames of the first
+# STOP_SETTLE_S after the request are skipped (the stand still shakes from the hand letting go of the knob), the
+# next LiveEngine.stop_frames (default STOP_FRAMES) are averaged into that stop's image, in floating point before
+# any rounding to 8 bits. On the ToupTek camera (gain 4, 171 ms, 2026-12-21) photon shot noise was about 3x the
+# read noise in variance, so N averaged frames gain about sqrt(N) in SNR, as one N times longer exposure would.
+STOP_SETTLE_S = 1.0
+STOP_FRAMES = 8
+STOP_FRAMES_MAX = 64
 
 
 def _is_simulated(truth) -> bool:
@@ -109,7 +118,12 @@ class SweepCapture:
     color_frames: list | None = None  # colour (BGR) frames matching `frames`, when the engine runs in colour mode
     white_balance: tuple[float, float, float] | None = None  # (B, G, R) gains already applied to color_frames
     linearization: str = ""  # LiveEngine.linearization at capture: what the luma values are
+    focus_channel: str = "luma"  # LiveEngine.focus_channel at capture: `frames` are this channel of the colour image
     lateral_ca: object | None = None  # chromatic.LateralCA to apply to color_frames (not yet applied)
+    # stops the user marked (LiveEngine.mark_stop), in order: dicts with "frame" (float32 average of the stop's
+    # corrected luma frames at full resolution, not rounded), "color" (uint8 BGR average or None), "seqs", "stamps",
+    # "z"
+    stops: list = field(default_factory=list)
 
     @property
     def usable(self) -> bool:
@@ -125,6 +139,7 @@ class SweepBuffer:
 
     def __init__(self):
         self.frames, self.color_frames, self.z, self.tiles, self.seqs, self.stamps = [], [], [], [], [], []
+        self.stops: list[dict] = []  # marked stops (SweepCapture.stops): kept whole, never thinned
 
     def append(self, frame, z, tiles, seq, ts, bgr=None):
         self.frames.append(frame)
@@ -191,6 +206,9 @@ class LiveEngine:
         self.source: FrameSource | None = None
         self.exposure: float | None = None
         self.linearize = False
+        # the channel frames are measured on (calibration.FOCUS_CHANNELS): set from the source by the engine loop
+        # (FrameSource.focus_channel), by hand in batch use and tests
+        self.focus_channel = "luma"
         self.color_mode = False  # when True, colour frames flow through SweepBuffer.color_frames and the RGB mosaic
         # (B, G, R) gains applied to every colour output (preview, sweep colour frames, colour mosaic), never to luma:
         # the measurement, darks and flats stay independent of the white balance
@@ -221,6 +239,11 @@ class LiveEngine:
         self._n_preroll = 0
         self._stride, self._zcount = 1, 0
         self._held = None  # an incomplete sweep kept for HOLD_FRAMES in case focusing resumes
+        self.on_stop = None  # callback(number of stops marked in the open capture), after each marked stop
+        self._stop_req = False  # mark_stop asked for a stop; the engine thread starts collecting it
+        self._stop = None  # the stop being collected: settle deadline, running sums, frame numbers
+        self.stops_marked = 0  # stops marked in the open capture (read by the GUI; written by the engine thread)
+        self.stop_frames = STOP_FRAMES  # frames averaged into each marked stop
         self._pending_patches: list = []
         self._mosaic_view = ((np.full((8, 8), np.nan, np.float32), (0, 0), 1), [], 0, 0, None)
         self._mosaic_rgb_view: np.ndarray | None = None
@@ -294,6 +317,55 @@ class LiveEngine:
             self._cancel_calibration("the objective changed")
             self._reset_motion()
             return restart
+
+    def mark_stop(self) -> bool:
+        """The user is at the next stop of a stepped Z capture and has let go of the knob. The engine skips the
+        frames of the next STOP_SETTLE_S, then averages `stop_frames` into that stop. False (nothing asked) while
+        no manual Z capture is open or the previous stop is still being collected. Called from the GUI thread: it
+        only sets a flag the engine thread reads, so it never waits for the engine."""
+        if self.sm.override != Override.Z or self._stop_req or self._stop is not None:
+            return False
+        self._stop_req = True
+        return True
+
+    @property
+    def stop_busy(self) -> bool:
+        """A marked stop is waiting to settle or being averaged."""
+        return self._stop_req or self._stop is not None
+
+    def _collect_stop(self, state, corr, cbgr, seq, ts, z_true) -> None:
+        if state != State.Z_SWEEP:
+            if self.sm.override == Override.Z:  # the capture is still opening: its first frame comes next
+                return
+            if self._stop is not None or self._stop_req:  # Finish came before the stop was complete: not kept
+                self.log("marked stop not kept: the capture ended before its frames were taken", seq)
+            self._stop_req, self._stop = False, None
+            return
+        if self._stop_req:
+            self._stop_req = False
+            self._stop = {"after": ts + STOP_SETTLE_S, "sum": None, "csum": None, "seqs": [], "stamps": [], "z": []}
+        st = self._stop
+        if st is None or ts < st["after"]:
+            return
+        f = np.asarray(corr, np.float32)  # the corrected luma before it is rounded to 8 bits
+        st["sum"] = f.copy() if st["sum"] is None else st["sum"] + f
+        if cbgr is not None:
+            c = cbgr.astype(np.float32)
+            st["csum"] = c if st["csum"] is None else st["csum"] + c
+        st["seqs"].append(seq)
+        st["stamps"].append(ts)
+        st["z"].append(z_true)
+        n = len(st["seqs"])
+        if n < max(1, int(self.stop_frames)):
+            return
+        color = np.clip(st["csum"] / n + 0.5, 0, 255).astype(np.uint8) if st["csum"] is not None else None
+        self._buf.stops.append({"frame": st["sum"] / n, "color": color, "seqs": st["seqs"], "stamps": st["stamps"],
+                                "z": st["z"]})
+        self._stop = None
+        self.stops_marked = len(self._buf.stops)
+        self.log(f"stop {self.stops_marked} marked: frames {st['seqs'][0]}..{st['seqs'][-1]}", seq)
+        if self.on_stop:
+            self.on_stop(self.stops_marked)
 
     def set_override(self, mode: Override):
         with self._lock:
@@ -391,6 +463,8 @@ class LiveEngine:
         self._preroll.clear()
         self._seq_hist.clear()
         self._buf = SweepBuffer()
+        self._stop_req, self._stop = False, None
+        self.stops_marked = 0
         self._sweep_simulated = False
         self._sweep_manual = False
         self._n_preroll = 0
@@ -454,7 +528,7 @@ class LiveEngine:
         h, w = raw.shape
         if r["est"] is None:
             cal = self.store.get(self.objective)
-            dark = cal.darks.get(radiometric_key(raw.shape, self.exposure))
+            dark = cal.darks.get(radiometric_key(raw.shape, self.exposure, self.focus_channel))
             if self.linearize:
                 resp = self.response_for(raw.shape)
                 sat_lim = float(bgr_to_luma(np.array([[round(SATURATED_LUMA)]], np.uint8), True, resp)[0, 0])
@@ -472,7 +546,7 @@ class LiveEngine:
         r["est"].add(raw, (feat.dx_field * w, feat.dy_field * h))
         if r["est"].progress()["ready"]:
             res = r["est"].result()
-            rkey = radiometric_key(raw.shape, self.exposure)
+            rkey = radiometric_key(raw.shape, self.exposure, self.focus_channel)
             self._flat_req = None
             note = (f"{FLAT_ESTIMATED}: {res['pairs']} frame pairs, {res['travel']:.1f} fields of travel, residual "
                     f"{res['residual_rms']:.3f}, brightness change {res['brightness_rms']:.3f} (log units)")
@@ -647,7 +721,7 @@ class LiveEngine:
         h, w = raw.shape
         if r["est"] is None:
             cal = self.store.get(self.objective)
-            dark = cal.darks.get(radiometric_key(raw.shape, self.exposure))
+            dark = cal.darks.get(radiometric_key(raw.shape, self.exposure, self.focus_channel))
             r["est"] = DistortionEstimator(raw.shape, dark=float(np.mean(dark)) if dark is not None else 0.0)
             r["shape"] = raw.shape
             r["est"].add(raw, None)
@@ -716,8 +790,9 @@ class LiveEngine:
                            self.exposure, self.linearize, prev_shape,
                            self.objective, manual=manual, color_frames=c_frames,
                            white_balance=self.wb_gains if c_frames is not None else None,
-                           linearization=self.linearization(shape),
-                           lateral_ca=self.lateral_ca_for(shape) if c_frames is not None else None)
+                           linearization=self.linearization(shape), focus_channel=self.focus_channel,
+                           lateral_ca=self.lateral_ca_for(shape) if c_frames is not None else None,
+                           stops=list(buf.stops))
         if self.sync_callbacks:
             self.on_sweep(cap)
         else:
@@ -779,7 +854,7 @@ class LiveEngine:
     # ------------------------------------------------------------------ loop
     def _corrector_for(self, shape):
         cal = self.store.get(self.objective)
-        key = radiometric_key(shape, self.exposure)
+        key = radiometric_key(shape, self.exposure, self.focus_channel)
         full_key = (self.objective.name, key, id(cal.darks.get(key)), id(cal.flats.get(key)))
         if full_key != self._corrector_key:
             self._corrector = RadiometricCorrector(cal.darks.get(key), cal.flats.get(key))
@@ -800,6 +875,7 @@ class LiveEngine:
             with self._lock:
                 if gen != self.source_generation or src is not self.source:  # switched while we fetched
                     continue
+                self.focus_channel = src.focus_channel
                 self._last_src, self._last_seq = src, seq
                 try:
                     render = self._process(bgr, truth, src.fps, fps_proc, seq, ts, src.jpeg_for(seq))
@@ -901,13 +977,14 @@ class LiveEngine:
     def linearization(self, shape: tuple[int, int]) -> str:
         """What 'linearize' means for frames of this size now: the provenance word for results."""
         if not self.linearize:
-            return "off (gamma-encoded luma Y')"
+            return "off (gamma-encoded luma Y')" if self.focus_channel == "luma" else "off (green channel, as delivered)"
         c = self.response_for(shape)
         return (f"measured camera response (gamma-equivalent {c.gamma_equivalent():.2f})" if c is not None
                 else "gamma 2.2 assumed (no measured response for this camera and size)")
 
     def _process(self, bgr, truth, fps_in, fps_proc, seq, ts, jpeg=None):
-        raw = bgr_to_luma(bgr, self.linearize, self.response_for(bgr.shape) if self.linearize else None)
+        raw = focus_signal(bgr, self.focus_channel, self.linearize,
+                           self.response_for(bgr.shape) if self.linearize else None)
         if raw.shape != getattr(self, "_frame_shape", raw.shape):
             # a camera mode change (or reconnect at another size): motion, sweep and mosaic belong to the old mode
             self.log(f"frame size changed {self._frame_shape[1]}x{self._frame_shape[0]} -> "
@@ -932,7 +1009,7 @@ class LiveEngine:
                 if len(req["frames"]) >= req["n"]:
                     cal = self.store.get(req["objective"])
                     avg = np.mean(np.stack(req["frames"]).astype(np.float64), 0).astype(np.float32)
-                    rkey = radiometric_key(raw.shape, req["exposure"])
+                    rkey = radiometric_key(raw.shape, req["exposure"], self.focus_channel)
                     with self.store._lock:
                         (cal.darks if req["kind"] == "dark" else cal.flats)[rkey] = avg
                         if req["kind"] == "flat":
@@ -1013,6 +1090,7 @@ class LiveEngine:
                     self.log("sweep resumed (merged with the previous incomplete part)", seq)
                 else:
                     self._buf = SweepBuffer()
+                    self.stops_marked = 0
                     for item in self._preroll:  # the blurry start is part of the sweep
                         self._buf.append(*item)
                     self._n_preroll = len(self._buf)
@@ -1061,6 +1139,7 @@ class LiveEngine:
             if state != State.PAN:  # the stage moved: the held part no longer belongs to this view
                 self._emit(held[0], held[1], held[2], held[4], held[5], held[6], mosaic_generation=held[8])
 
+        self._collect_stop(state, corr, cbgr, seq, ts, z_true)
         in_focus = None
         if state == State.Z_SWEEP:
             if self._zcount % self._stride == 0:

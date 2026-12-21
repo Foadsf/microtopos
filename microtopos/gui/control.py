@@ -34,6 +34,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QAbstractButton
 
 from ..ctl import runtime_dir, server_name
+from ..kinematics import Override
 
 _log = logging.getLogger(__name__)
 MAX_REQUEST = 1 << 20
@@ -165,14 +166,19 @@ class ControlServer(QObject):
             "result_z": {**{k: (w.result or {})[k] for k in ("z_mode", "z_status", "z_step_um", "z_source",
                                                                "z_orientation", "frames_in") if k in (w.result or {})},
                          **({"pauses": len(w.result["stepped_pauses"])} if "stepped_pauses" in (w.result or {})
+                            else {}),
+                         **({"marked_stops": w.result["stepped_marked"]} if "stepped_marked" in (w.result or {})
                             else {})},
+            "stops_marked": w.engine.stops_marked if w.engine.sm.override == Override.Z else None,
+            "stop_busy": w.engine.stop_busy,
             "objective": w.obj.name,
             "objectives": [w.cmb_obj.itemText(i) for i in range(w.cmb_obj.count())],
             "tab": w.tabs.tabText(w.tabs.currentIndex()),
             "recording": bool(getattr(src, "recording", False)),
             "recording_frames": getattr(src, "rec_frames", 0),
             "recording_dir": str(getattr(src, "rec_dir", "") or "") or None,
-            "engine": {"state": str(s.state), "seq": s.seq, "error": getattr(s, "engine_error", None)},
+            "engine": {"state": str(s.state), "seq": s.seq, "error": getattr(s, "engine_error", None),
+                       "focus_channel": w.engine.focus_channel},
             "mosaic": {"keyframes": len(m.keyframes), "insets": len(m.insets), "areas": m.areas, "lost": m.lost,
                        "hold": s.mosaic_hold},
             "camera": {"readback": dict(getattr(src, "readback", {}) or {}),
@@ -276,11 +282,15 @@ class ControlServer(QObject):
         return {"result": r.get("label"), "travel_um": float(travel_um), "direction": label, "keep": bool(keep)}
 
     def cmd_stepped(self, on: bool | None = None, divisions: int | None = None, knob_um: float | None = None,
-                    travel_mm: float | None = None):
+                    travel_mm: float | None = None, frames_per_stop: int | None = None):
         """Stepped sweeps on/off, divisions per step, a typed knob scale (µm per division; ESTIMATED), and the last
-        sweep's dial travel in mm (0 = not given; used by the next Reconstruct last sweep). Returns the settings and
-        the knob's status and source."""
+        sweep's dial travel in mm (0 = not given; used by the next Reconstruct last sweep), and the frames averaged at
+        each stop marked with Enter. Returns the settings and the knob's status and source."""
         w = self.w
+        if frames_per_stop is not None:
+            if not w.sp_stop_frames.minimum() <= int(frames_per_stop) <= w.sp_stop_frames.maximum():
+                return False, f"frames_per_stop must be {w.sp_stop_frames.minimum()}..{w.sp_stop_frames.maximum()}"
+            w.sp_stop_frames.setValue(int(frames_per_stop))
         if travel_mm is not None:
             if not 0 <= float(travel_mm) <= w.sp_travel.maximum():
                 return False, f"travel_mm must be 0..{w.sp_travel.maximum():g} (0 = not given)"
@@ -298,7 +308,7 @@ class ControlServer(QObject):
             w.chk_stepped.setChecked(bool(on))
         um, status, src = w.knob()
         return {"stepped": w.chk_stepped.isChecked(), "divisions": w.sp_step_div.value(), "knob_um_per_div": um,
-                "dial_travel_mm": w.sp_travel.value() or None,
+                "dial_travel_mm": w.sp_travel.value() or None, "frames_per_stop": w.engine.stop_frames,
                 "knob_status": status, "knob_source": src, "knob_label": w.lbl_knob.text()}
 
     def cmd_step_height(self, a: list, b: list, result: str | None = None):

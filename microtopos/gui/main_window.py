@@ -86,7 +86,7 @@ from ..camera import (
 )
 from ..focus import MEASURES
 from ..kinematics import Override, State, guess_objective
-from ..live import MIN_COMPLETENESS, LiveEngine, SweepCapture
+from ..live import MIN_COMPLETENESS, STOP_FRAMES, STOP_FRAMES_MAX, LiveEngine, SweepCapture
 from ..objectives import resolve, resolve_result
 from ..stacking import stack_frames
 from ..stage import GrblStageDriver, SimulatedStageDriver, StageDriver, capture_z_sweep, list_serial_ports
@@ -150,6 +150,7 @@ DEFAULT_PROFILE_CUTOFF_TEXT = (f"the profile length / {metrology.PROFILE_TRAVERS
 class Bridge(QObject):
     sweep = Signal(object)
     objective_hint = Signal(object)
+    stop = Signal(int)
 
 
 class Job(QThread):
@@ -263,6 +264,14 @@ def _stepped_job(*args, color_frames=None, lateral_ca=None, **kw):
     return zstack.reconstruct_stepped(*args, color_frames=color_frames, **kw)
 
 
+def _marked_job(*args, color_stops=None, lateral_ca=None, **kw):
+    """zstack.reconstruct_marked_stops, with the lateral chromatic aberration removed from the colour stops first."""
+    if color_stops is not None and lateral_ca is not None:
+        color_stops = [lateral_ca.apply(c) for c in color_stops]
+    return zstack.reconstruct_marked_stops(*args, color_stops=color_stops, **kw)
+
+
+STOP_BUTTON = "Stop reached (Enter)"
 CA_FRAMES = 3
 
 
@@ -380,6 +389,8 @@ class MainWindow(QMainWindow):
         self._load_white_balance()
         self.engine.on_sweep = self.bridge.sweep.emit
         self.engine.on_objective_hint = self.bridge.objective_hint.emit
+        self.engine.on_stop = self.bridge.stop.emit
+        self.bridge.stop.connect(self._on_stop_marked)
         self.bridge.sweep.connect(self._on_sweep)
         self.bridge.objective_hint.connect(self._on_objective_hint)
         self.source = None
@@ -643,6 +654,12 @@ class MainWindow(QMainWindow):
         self.btn_manual = self._btn("Start Z capture", self._toggle_manual, "Start or finish a manual focus sweep (Space)",
                                     primary=True)
         h.addWidget(self.btn_manual)
+        self.btn_stop = self._btn(STOP_BUTTON, self._mark_stop,
+                                  "Stepped sweeps: at each stop let go of the knob and press Enter. The app waits for "
+                                  "the stand to settle, averages a few frames, and says 'Stop N captured': then turn "
+                                  "to the next stop. The heights use one step per marked stop.")
+        self.btn_stop.setVisible(False)
+        h.addWidget(self.btn_stop)
         self.btn_rec = QPushButton("Record raw stream")
         self.btn_rec.setCheckable(True)
         self.btn_rec.setFocusPolicy(Qt.TabFocus)
@@ -1502,7 +1519,9 @@ class MainWindow(QMainWindow):
                                     "Each pause is one z position, so the heights are in µm whatever the speed of "
                                     "each turn.")
         self.chk_stepped.toggled.connect(lambda on: (self.settings.setValue("z/stepped", on),
-                                                     self._refresh_checklist()))
+                                                     self._refresh_checklist(),
+                                                     self.btn_stop.setVisible(on and self.engine.sm.override
+                                                                              == Override.Z)))
         self.sp_step_div = QSpinBox()
         self.sp_step_div.setRange(1, 200)
         self.sp_step_div.setValue(self.settings.value("z/step_divisions", 1, type=int))
@@ -1521,6 +1540,15 @@ class MainWindow(QMainWindow):
                                   "capture minus the reading at Start, then Reconstruct last sweep. It fixes how "
                                   "many stops were made, so stops that left no pause in the images (nothing in focus "
                                   "between two surfaces) are still counted. Cleared when the next Z capture starts.")
+        self.sp_stop_frames = QSpinBox()
+        self.sp_stop_frames.setRange(1, STOP_FRAMES_MAX)
+        self.sp_stop_frames.setValue(self.settings.value("z/stop_frames", STOP_FRAMES, type=int))
+        self.sp_stop_frames.setSuffix(" frames")
+        self.sp_stop_frames.setToolTip("Frames averaged at each stop marked with Enter (after a 1 s settle). The "
+                                       "noise falls as 1/sqrt(frames) while photon noise dominates, as it did on "
+                                       "the ToupTek camera; each frame adds one exposure time to every stop.")
+        self.sp_stop_frames.valueChanged.connect(self._stop_frames_changed)
+        self.engine.stop_frames = self.sp_stop_frames.value()
         self.sp_knob = QDoubleSpinBox()
         self.sp_knob.setRange(0.0, 1000.0)
         self.sp_knob.setDecimals(3)
@@ -1543,6 +1571,7 @@ class MainWindow(QMainWindow):
         f.addRow(self.chk_stepped)
         f.addRow("Step", self.sp_step_div)
         f.addRow("Dial travel", self.sp_travel)
+        f.addRow("Frames per stop", self.sp_stop_frames)
         f.addRow("Knob per division", self.sp_knob)
         return section("5. Z scale", f, self.lbl_knob, self.btn_knob_cal, self.btn_z_travel, self.btn_z_ruler,
                        self.btn_z_clear, self.lbl_z,
@@ -1760,6 +1789,10 @@ class MainWindow(QMainWindow):
         if event.key() == Qt.Key_Space and event.modifiers() == Qt.NoModifier and not self._typing():
             if not event.isAutoRepeat():
                 self._toggle_manual()
+            event.accept()
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and not self._typing() and self.btn_stop.isVisible():
+            if not event.isAutoRepeat():
+                self._mark_stop()
             event.accept()
         else:
             super().keyPressEvent(event)
@@ -2320,14 +2353,41 @@ class MainWindow(QMainWindow):
         mode = Override(text)
         self.engine.set_override(mode)
         self.btn_manual.setText("Finish Z capture" if mode == Override.Z else "Start Z capture")
+        self.btn_stop.setText(STOP_BUTTON)
+        self.btn_stop.setVisible(mode == Override.Z and self.chk_stepped.isChecked())
 
     def _toggle_manual(self):
         if self.engine.sm.override == Override.Z:
+            if self.engine.stop_busy:
+                self.notify("Finished while a stop was still being captured: that stop is not kept.", "warning")
             self.cmb_override.setCurrentText(Override.AUTO.value)
         else:
             self.sp_travel.setValue(0.0)  # the dial travel belongs to one sweep: never carry it into the next
             self.cmb_override.setCurrentText(Override.Z.value)
-            self.notify("Capturing: turn the fine focus through the surface, then press Space.")
+            if self.chk_stepped.isChecked():
+                self.notify("Stepped capture: at each stop let go of the knob and press Enter (or 'Stop reached'), "
+                            "wait for 'Stop captured', turn to the next stop. Finish Z capture after the last one.")
+            else:
+                self.notify("Capturing: turn the fine focus through the surface, then press Space.")
+
+    def _mark_stop(self):
+        if self.engine.sm.override != Override.Z or not self.chk_stepped.isChecked():
+            self.notify("Marking stops is for stepped sweeps: tick Stepped sweeps (Z scale step), then Start Z "
+                        "capture.", "warning")
+        elif not self.engine.mark_stop():
+            self.notify(f"Still capturing stop {self.engine.stops_marked + 1}: keep still until it says "
+                        "'Stop captured'.", "warning")
+        else:
+            self.btn_stop.setText(f"Capturing stop {self.engine.stops_marked + 1}…")
+            self.notify(f"Stop {self.engine.stops_marked + 1}: hands off, capturing…")
+
+    def _stop_frames_changed(self, v: int):
+        self.settings.setValue("z/stop_frames", v)
+        self.engine.stop_frames = v
+
+    def _on_stop_marked(self, n: int):
+        self.btn_stop.setText(f"{STOP_BUTTON} · {n} captured")
+        self.notify(f"Stop {n} captured. Turn to the next stop, let go, press Enter.", "success")
 
     def _toggle_record(self, on: bool):
         if not isinstance(self.source, CameraSource):
@@ -2673,7 +2733,8 @@ class MainWindow(QMainWindow):
         live = self.engine.snapshot()
         cam_ok = self.source is not None and (live.seq > 0)
         sim = self.sim_source is not None
-        rkey = radiometric_key(live.frame_shape, self.engine.exposure) if live.frame_shape[0] else None
+        rkey = (radiometric_key(live.frame_shape, self.engine.exposure, self.engine.focus_channel)
+                if live.frame_shape[0] else None)
         rad = rkey is not None and rkey in c.darks and rkey in c.flats
         fh, fw = (live.frame_shape[0], live.frame_shape[1]) if live.frame_shape[0] else (None, 1920)
         lat_status = c.lateral_status_for(fw, fh)  # CALIBRATED only where it covers the current camera mode
@@ -3137,7 +3198,7 @@ class MainWindow(QMainWindow):
                 "mosaic_generation": cap.mosaic_generation, "calibration_revision": cal.revision,
                 "preview_shape": list(cap.preview_shape), "exposure": cap.exposure, "linearize": cap.linearize,
                 "white_balance": list(cap.white_balance) if cap.white_balance else None,
-                "linearization": cap.linearization,
+                "linearization": cap.linearization, "focus_channel": cap.focus_channel,
                 "lateral_ca_corner_px": (round(cap.lateral_ca.fringe_px_at_corner(), 3)
                                          if cap.lateral_ca is not None else None),
                 "z_source": zsrc or (cal.z_source if zstat == CalStatus.ESTIMATED.value else ""),
@@ -3161,10 +3222,17 @@ class MainWindow(QMainWindow):
             meta.update(z_status=knob_status, z_knob_um_per_div=knob_um,
                         z_source=f"stepped sweep, {div} division(s) of {knob_um:g} µm ({knob_src})"
                                  + (f", dial travel {travel:g} µm" if travel else ""))
-            job = Job(_stepped_job, cap.frames, step, obj, um, label="Reconstruction", z_sign=sign, settings=st,
-                      color_frames=cap.color_frames, lateral_ca=cap.lateral_ca,
-                      step_source=f"{div} div x {knob_um:g} µm/div, {knob_status.lower()}", travel_um=travel,
-                      positions=cap.seqs or None)
+            src_text = f"{div} div x {knob_um:g} µm/div, {knob_status.lower()}"
+            if cap.stops:  # the user marked each stop: nothing to detect
+                meta["z_source"] += f", {len(cap.stops)} stops marked by hand"
+                colors = [c["color"] for c in cap.stops]
+                job = Job(_marked_job, [c["frame"] for c in cap.stops], step, obj, um, label="Reconstruction",
+                          z_sign=sign, settings=st, color_stops=colors if all(c is not None for c in colors) else None,
+                          lateral_ca=cap.lateral_ca, step_source=src_text, travel_um=travel)
+            else:
+                job = Job(_stepped_job, cap.frames, step, obj, um, label="Reconstruction", z_sign=sign, settings=st,
+                          color_frames=cap.color_frames, lateral_ca=cap.lateral_ca, step_source=src_text,
+                          travel_um=travel, positions=cap.seqs or None)
         else:
             job = Job(_reconstruct_job, cap.frames, z, obj, um, unit, zcal, st, label="Reconstruction",
                       sample_pos=sample_pos, z_sign=sign if z is None else None, color_frames=cap.color_frames,

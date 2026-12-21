@@ -54,11 +54,25 @@ v0.14.0 adds heights in µm without the even-knob-speed assumption, and makes th
   was 0.97–0.99; the even-speed hand path, given the true total travel, gave 0.86–0.99 on the same frames. A stop
   where nothing in the view is near focus leaves no pause in the images (between the two surfaces of a step at 10×,
   for example), and every height above it is then one step short; a turn of the wrong size cannot be detected.
+- **Marked stops** (Stepped sweeps ticked, during Start Z capture): at each stop let go of the knob and press
+  **Enter** (or *Stop reached*). The app skips the next second, while the stand still shakes from the hand, averages
+  the following frames (*Frames per stop* in *5. Z scale*, default 8; `microtopos-ctl stepped --frames-per-stop`)
+  into that stop, after dark/flat correction and before any rounding to 8 bits, and says *Stop N captured*; then
+  turn to the next stop. The heights take one
+  step per marked stop: nothing is detected, so stops near focus, where the image trembles and pause detection
+  fails, and stops where nothing is in focus count alike. A dial travel, when given, is only checked against the
+  number of stops. On simulated 10×/0.25 sweeps with Enter pressed while the knob was still turning, every stop held
+  only frames taken at that stop and the height slope against the truth was within 5 %. Finish during a stop that is
+  still being captured drops that stop. Not yet run on the real camera.
 - **Dial travel** (Z scale step, or `microtopos-ctl stepped --travel-mm`): with a dial indicator on the stage, step
   by its lines and enter the reading at Finish minus the reading at Start before *Reconstruct last sweep*. The
   travel fixes the number of stops; the stops nothing showed are put where the sweep spent the time for them (each
-  stretch of the capture is owed its time ÷ the typical stop-and-turn cycle), and a pause split in two by noise is
-  taken as one stop. A travel that does not fit the pauses seen is not used, and the result says so. On a simulated
+  stretch of the capture is owed its time ÷ the typical stop-and-turn cycle; the first and the last pause may last any
+  time, since the hand rests there before the first turn and before Finish), and a pause split in two is taken as one
+  stop only when no turn separates its halves. A travel that does not fit the pauses seen (it would need pauses with
+  turning frames between them taken as one stop) is not used, and the result says so. On the real camera at 4× on a
+  turned Ra 0.8 specimen (2026-12-21) live pause detection near focus found 14 to 18 pauses for 16 stops, and the same
+  recording gives 13 to 19 depending only on which frames are kept: prefer *Marked stops*. On a simulated
   10×/0.25 sweep with the first stops and three in the middle of the relief unseen, every pause got its true stop
   number and the height slope against the truth was within 5 %. On the real ToupTek camera (2026-12-20, 10×/0.25,
   a feeler-gauge blade lying on the stage, 0.01 mm stops read on the dial) the live map without the travel gave the
@@ -273,6 +287,31 @@ Bayer grid (measured); red at (0,0) and blue at (1,1) is the assumption in use u
 specimen. The lateral scale stays NOMINAL until it is calibrated with this camera: the nominal value does not know
 the sensor's 3.2 µm pixels or the 0.5× (or 1×) relay lens in the tube. Windows and macOS use the same libusb calls
 but have not been run with this camera.
+
+Noise, measured on 2026-12-21 at gain 4 and 170.9 ms (10×/0.25, a still specimen; 60 frame pairs, temporal
+variance at the native green sites against their mean, frame-to-frame shift below 0.02 px): 21.9 e⁻/DN, read plus
+quantisation noise 0.47 DN (≈ 10 e⁻), so the 255 DN top of the 8-bit range is about 5 400 e⁻ above black. A
+background at 25 DN had photon noise about 3× the read noise in variance (SNR ≈ 16 per frame): averaging N frames
+gains √N, as one exposure N times longer would, without saturating the bright parts. A lower gain with a longer
+exposure does not help this 8-bit output: at gain 1 one DN is ~88 e⁻, and in the same total time one 4× longer
+frame at gain 1 leaves ≥ 0.26 DN² of variance on that background (rounding alone 1/12 DN², even if all read noise
+came before the gain), four averaged frames at gain 4 0.23 DN². Fixed-pattern noise does not average out: record
+a dark and a flat (*3. Dark & flat*) at the exposure in use. The electron figures assume the variance-to-mean slope is the conversion gain (EMVA 1288 photon
+transfer); they were not checked with a calibrated light source.
+
+Depth is measured on the **green channel** for this camera (and for its recordings), not on luma. The objectives'
+colours come to focus at different heights: at 10×/0.25 blue was 8.9 µm and red 3.3 µm from green (2 826 tiles of
+a 305 µm sweep, each colour on its own Bayer sites, 2026-12-21), close to the 10 µm depth of field. Luma mixes the
+three, so its focus peak moves with the colour of the texture: on a simulated specimen with these offsets whose
+texture is red on one half and blue on the other, the two halves came out 1.0 µm apart on luma and 0.05 µm apart on
+green. The choice follows the camera, from its read-back: raw Bayer data demosaiced in MicroTopos → green;
+JPEG/YUV webcams, whose full-resolution signal is luma, the simulator and image files → luma (`microtopos-ctl
+status` shows it under `engine.focus_channel`; results record it as `focus_channel`). Darks and flats are kept per
+channel, so record them again on this camera. Other checks on the same recordings: about 245 isolated hot pixels
+(up to 128 DN above their neighbours, the same pixels 7 minutes apart) — the demosaic and the green channel are
+linear, so a dark at the working exposure removes them with their demosaic cross; fewer than 0.7 % of pixels
+saturated during the sweeps, so exposure bracketing is not used; in focus at 10× the image carries detail out to
+at least 0.3 cycles per pixel, so the 2×2 binned mode (0.25) would lose real detail and is not for measurement.
 
 v0.8 follows an external source review (November 2026). It adds:
 

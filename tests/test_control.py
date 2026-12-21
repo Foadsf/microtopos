@@ -155,6 +155,33 @@ def test_stepped_settings_over_the_socket(window, qapp):
     assert not _ask(qapp, {"cmd": "calibrate-knob", "reference_um": 100})["ok"]  # no stepped result selected
 
 
+def test_frames_per_stop_is_set_in_the_gui_and_by_microtopos_ctl(window, qapp, capsys):
+    """'Frames per stop' (Z scale section) and `microtopos-ctl stepped --frames-per-stop N` set how many frames the
+    engine averages into each stop marked with Enter; out-of-range values are refused and change nothing."""
+    window.sp_stop_frames.setValue(12)
+    assert window.engine.stop_frames == 12
+    code = {}
+
+    def run(argv):
+        try:
+            ctl.main(argv)
+        except SystemExit as e:
+            code["c"] = e.code
+
+    t = threading.Thread(target=run, args=(["stepped", "--frames-per-stop", "5"],))
+    t.start()
+    t0 = time.time()
+    while t.is_alive() and time.time() - t0 < 20:
+        qapp.processEvents()
+        time.sleep(0.005)
+    t.join(1)
+    assert code["c"] == 0, capsys.readouterr().err
+    assert '"frames_per_stop": 5' in capsys.readouterr().out
+    assert window.engine.stop_frames == 5 and window.sp_stop_frames.value() == 5
+    assert not _ask(qapp, {"cmd": "stepped", "frames_per_stop": 0})["ok"]
+    assert window.engine.stop_frames == 5
+
+
 def test_status_reports_the_selected_results_warnings_and_z_scale(window, qapp):
     """What the Report tab lists, and how z was scaled (stepped: the pauses found), without a screenshot."""
     window.result = {"label": "#7", "warnings": ["Stepped sweep: 9 pauses found in 60 frames, taken as 7.67 µm apart"],

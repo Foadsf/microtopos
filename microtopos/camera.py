@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .calibration import native_focus_channel
 from .optics import Objective
 from .simulator import SpecimenSimulator
 from .stage import StageError, StageReadout
@@ -276,6 +277,12 @@ class FrameSource:
         self.label_with_stage = False
         FrameSource._ids += 1
         self.source_id = f"{type(self).__name__}-{FrameSource._ids}"
+
+    @property
+    def focus_channel(self) -> str:
+        """The channel frames from this source are measured on (calibration.native_focus_channel of its read-back:
+        green for raw Bayer data demosaiced in MicroTopos, live or recorded; luma otherwise)."""
+        return native_focus_channel(getattr(self, "readback", None))
 
     @property
     def consumed_seq(self) -> int:

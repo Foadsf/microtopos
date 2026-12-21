@@ -154,6 +154,8 @@ def main(argv=None):
     p.add_argument("--knob-um", dest="knob_um", type=float, help="µm per division (typed in: ESTIMATED)")
     p.add_argument("--travel-mm", dest="travel_mm", type=float,
                    help="the last sweep's dial travel, reading at Finish minus at Start (0 = not given)")
+    p.add_argument("--frames-per-stop", dest="frames_per_stop", type=int,
+                   help="frames averaged at each stop marked with Enter")
     p = sub.add_parser("step-height", help="step height A->B on the selected result; rectangles in µm")
     p.add_argument("a", type=float, nargs=4, metavar=("AX0", "AY0", "AX1", "AY1"))
     p.add_argument("b", type=float, nargs=4, metavar=("BX0", "BY0", "BX1", "BY1"))

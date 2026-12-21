@@ -109,8 +109,9 @@ class ObjectiveCalibration:
         return CalStatus.CALIBRATED if self.covers(frame_width, frame_height) else CalStatus.NOMINAL
 
 
-def radiometric_key(shape: tuple[int, int], exposure: float | None) -> str:
-    """Key of a dark/flat frame: "WxH@exposure". Exposure is keyed at 0.1 ms precision, as recorded: rounding
+def radiometric_key(shape: tuple[int, int], exposure: float | None, channel: str = "luma") -> str:
+    """Key of a dark/flat frame: "WxH@exposure", with "/green" appended for frames measured on the green channel
+    (focus_channel), so a dark or flat recorded on luma is never applied to green frames or the other way. Exposure is keyed at 0.1 ms precision, as recorded: rounding
     to whole ms made darks recorded at e.g. 7.8 ms and 8.4 ms share the key "@8", so the wrong one was
     applied. Whole-ms exposures keep their historic key ("WxH@8"), so darks/flats recorded at a whole-ms
     exposure still match; a dark recorded at a fractional exposure under an old integer key no longer
@@ -122,7 +123,7 @@ def radiometric_key(shape: tuple[int, int], exposure: float | None) -> str:
     else:
         val = round(float(exposure), 1)
         exp = "0" if val == 0 else (f"{int(val)}" if val.is_integer() else f"{val:.1f}")
-    return f"{w}x{h}@{exp}"
+    return f"{w}x{h}@{exp}" + ("" if channel == "luma" else f"/{channel}")
 
 
 def today() -> str:
@@ -381,6 +382,44 @@ class RadiometricCorrector:
         if gain is not None:
             out = out * gain
         return out.astype(np.float32, copy=False)
+
+
+# The image channel focus, depth and every frame-based measurement are computed on (LiveEngine.focus_channel).
+#   "green": frames demosaiced in MicroTopos from a raw Bayer sensor (the ToupTek driver, and recordings of it).
+#     The colours of a microscope objective come to focus at different heights: on the ToupTek at 10x/0.25 blue was
+#     8.9 um and red 3.3 um from green (2 826 tiles of a 305 um sweep, native Bayer sites only, 2026-12-21), close
+#     to the 10 um depth of field. Luma mixes the three, so its focus peak moves with the colour of the texture
+#     (dust, rust, coloured defects); green alone has half the sensor's sites and no such shift.
+#   "luma": JPEG/YUV cameras, whose full-resolution signal is the luma Y' (their colour is subsampled, so their
+#     green channel carries the coarser chroma), the simulator, and image files.
+FOCUS_CHANNELS = ("luma", "green")
+
+
+def native_focus_channel(readback: dict | None) -> str:
+    """The focus channel for frames from a source with this read-back (live or recorded): green when the camera
+    streamed raw Bayer data that MicroTopos demosaiced, luma otherwise."""
+    return "green" if str((readback or {}).get("fourcc", "")).startswith("Bayer") else "luma"
+
+
+def focus_signal(bgr: np.ndarray, channel: str = "luma", linearize: bool = False, response=None) -> np.ndarray:
+    """The single-channel float32 image (0..255 scale) that focus and depth are measured on: bgr_to_luma for
+    "luma"; for "green" the green channel, linearized like luma when asked (a measured BGR response through its
+    green curve, a luma response applied to green, else gamma 2.2), normalised so DN 255 gives 255."""
+    if channel == "luma" or bgr.ndim == 2:
+        return bgr_to_luma(bgr, linearize, response)
+    if channel != "green":
+        raise ValueError(f"unknown focus channel {channel!r}; one of {FOCUS_CHANNELS}")
+    scale = (1.0 / 257.0) if bgr.dtype == np.uint16 else 1.0
+    g = bgr[..., 1].astype(np.float32) * scale
+    if not linearize:
+        return g
+    if response is None:
+        return (255.0 * np.power(np.clip(g / 255.0, 0.0, None), 2.2)).astype(np.float32)
+    lut = response.lut
+    if response.channels == "luma":
+        return (response.linearize(g) * (255.0 / float(lut[0, 255]))).astype(np.float32)
+    lin = response.linearize(np.repeat(g[..., None], 3, axis=2))[..., 1]
+    return (lin * (255.0 / float(lut[1, 255]))).astype(np.float32)
 
 
 def bgr_to_luma(bgr: np.ndarray, linearize: bool = False, response=None) -> np.ndarray:

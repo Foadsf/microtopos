@@ -147,6 +147,106 @@ def test_a_dial_travel_that_does_not_fit_the_pauses_is_not_used():
     assert any("not a whole number" in w for w in res["warnings"])
 
 
+def test_a_long_first_pause_is_not_taken_for_a_stop_nobody_saw():
+    """The pauses the app found in a real dial-stepped sweep (ToupTek camera, 4x, Ra 0.8 turned specimen, dial 50 to
+    80 in 2-line steps = 16 stops, 2026-12-21): the hand rested 16 frames at the start, about 7 at the other stops,
+    and one pause came out split in two with no turn between the halves. Every stop was seen, so the stop numbers
+    are 0..15 with the two halves sharing one; counting the rest at the start as turning time puts a stop nobody
+    made after the first pause."""
+    runs = [(0, 16), (23, 29), (32, 41), (45, 53), (58, 65), (73, 80), (84, 93), (97, 101), (108, 116), (120, 123),
+            (123, 126), (128, 136), (139, 146), (154, 160), (163, 169), (177, 183), (189, 194)]
+    positions = 3008 + 2 * np.arange(194)  # camera frame numbers: the live buffer kept every other frame
+    stops = sff.place_unseen_stops(runs, positions, 16)
+    assert stops.tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 11, 12, 13, 14, 15]
+
+
+
+def test_pauses_split_with_no_frame_between_do_not_refuse_the_dial_travel(monkeypatch):
+    """The pauses the app found in a real dial-stepped sweep (ToupTek camera, 4x, Ra 0.8 turned specimen, dial 50 to
+    80 in 2-line steps = 16 stops, hands off the knob while waiting, 2026-12-21): the first pause came out in three
+    pieces and a later one in two, each piece starting on the frame after the previous one ended, and one stop left
+    no pause. Pieces with no frame between them are one stop; they are not evidence that the travel does not fit,
+    so the travel is used: stops 0,0,0,1,3..8,8,9..15, and the result says so."""
+    runs = [(0, 8), (8, 11), (11, 14), (18, 22), (35, 39), (43, 46), (52, 56), (61, 64), (68, 73), (77, 80), (80, 83),
+            (84, 91), (92, 97), (99, 102), (107, 112), (117, 126), (128, 133), (137, 142)]
+    obj, _, _, _, _, frames = _sweep(3, "4x / 0.10")
+    frames = frames[:147]
+    monkeypatch.setattr(zstack.sff, "find_plateaus",
+                        lambda fr, _m=None: sff.Plateaus(runs, np.zeros(len(fr)), 1.0, []))
+    res = zstack.reconstruct_stepped(frames, 20.0, obj, obj.nominal_um_per_px(frames[0].shape[1]), z_sign=1,
+                                     travel_um=300.0, positions=2071 + 2 * np.arange(147))
+    assert res["stepped_stops"] == [0, 0, 0, 1, 3, 4, 5, 6, 7, 8, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert not any("does not fit" in w for w in res["warnings"]), res["warnings"]
+    assert any("3 pause(s)" in w and "3 with no frame between" in w for w in res["warnings"]), res["warnings"]
+    assert any("1 stops were not" in w for w in res["warnings"]), res["warnings"]
+
+
+# ------------------------------------------------------------------------------------------- stops marked by hand
+
+
+@functools.cache
+def _marked_capture(seed: int = 22, objective: str = "10x / 0.25", early: int = 1):
+    """A stepped sweep through the live engine with each stop marked by hand (LiveEngine.mark_stop): turns of 2-3
+    frames, pauses of 14-16 frames at 4 frames/s. Enter is pressed `early` frames before each pause begins, while
+    the knob is still turning (the hand lets go a moment after pressing). Returns the capture, the stop
+    callbacks, the stepped trajectory and the simulator."""
+    from microtopos import calibration, kinematics, live
+
+    obj = resolve(objective, objset=BUILTIN)
+    sim = SpecimenSimulator(seed, obj)
+    zs, pid, step = sim.stepped_trajectory(pause=(14, 16), turn=(2, 3))
+    eng = live.LiveEngine(calibration.CalibrationStore(None), obj)
+    eng.sync_callbacks = True
+    caps, marked = [], []
+    eng.on_sweep, eng.on_stop = caps.append, marked.append
+    presses = {max(int(i) - early, 0) for i in np.flatnonzero(np.diff(pid, prepend=-2) != 0) if pid[i] >= 0}
+    eng.sm.override = kinematics.Override.Z
+    for i, z in enumerate(zs):
+        if i in presses:
+            assert eng.mark_stop()
+        sim.focus_z_um = float(z)
+        eng.process_frame(sim.render()[0], i * 0.25, i + 1, truth=sim)
+    eng.sm.override = kinematics.Override.AUTO
+    eng.process_frame(sim.render()[0], len(zs) * 0.25, len(zs) + 1, truth=sim)
+    manual = [c for c in caps if c.manual]
+    assert len(manual) == 1
+    return manual[0], marked, (zs, pid, step), sim, obj
+
+
+def test_marked_stops_hold_only_frames_taken_at_the_stop():
+    """Each Enter gives one stop, in order, averaged only from frames taken at that stop: the frames of the first
+    second after Enter (the knob still turning, the stand still shaking) are left out. More frames than the sweep
+    buffer keeps (it is thinned 2:1) do not thin the stops."""
+    from microtopos import live
+
+    cap, marked, (zs, pid, _), _, _ = _marked_capture()
+    n = int(pid.max()) + 1
+    assert len(zs) > live.MAX_SWEEP_FRAMES  # the sweep buffer was thinned
+    assert marked == list(range(1, n + 1))
+    assert len(cap.stops) == n
+    for k, stop in enumerate(cap.stops):
+        stop_z = float(zs[pid == k][0])
+        assert len(stop["seqs"]) == live.STOP_FRAMES
+        assert stop["z"] == [stop_z] * live.STOP_FRAMES, (k, stop["z"], stop_z)
+
+
+def test_marked_stops_give_true_heights_and_the_dial_travel_is_checked_against_them():
+    """The heights from the marked stops match the truth (slope 1 +/- 5 %, r >= 0.98) with no pause detection; a
+    dial travel that is the marked steps passes, one two steps longer is reported (a stop missed or a turn not
+    the stated size) and changes nothing."""
+    cap, _, (_, _, step), sim, obj = _marked_capture()
+    um = obj.nominal_um_per_px(cap.stops[0]["frame"].shape[1])
+    frames = [s["frame"] for s in cap.stops]
+    res = zstack.reconstruct_marked_stops(frames, step, obj, um, z_sign=1,
+                                          travel_um=(len(frames) - 1) * step)
+    slope, r = _slope_r(res, sim)
+    assert abs(slope - 1) <= 0.05 and r >= 0.98, (slope, r)
+    assert res["stepped_marked"] == len(frames) and res["z_mode"] == "stepped"
+    assert not any("dial travel" in w for w in res["warnings"]), res["warnings"]
+    off = zstack.reconstruct_marked_stops(frames, step, obj, um, z_sign=1, travel_um=(len(frames) + 1) * step)
+    assert any("stops were marked" in w and "dial travel" in w for w in off["warnings"]), off["warnings"]
+    assert np.allclose(off["height"], res["height"], equal_nan=True)
+
 # ------------------------------------------------------------------------------------------------ the GUI path
 @pytest.fixture
 def window(tmp_path, monkeypatch):
@@ -261,6 +361,77 @@ def test_gui_dial_travel_reaches_the_reconstruction_and_is_cleared_by_the_next_c
     assert w.sp_travel.value() == 0
     w._toggle_manual()
 
+
+
+def test_a_marked_stop_averages_the_corrected_frames_before_rounding():
+    """A stop is the mean of the flat-corrected frames as computed, not of frames first rounded to whole DN: a
+    noise-free 100 DN frame under a flat of 160 / 140 DN (mean 150) is 93.75 and 107.14 DN after correction,
+    and the stop must say so, not 94 and 107. The number of frames averaged is the engine's stop_frames."""
+    from microtopos import calibration, kinematics, live
+    from microtopos.calibration import radiometric_key
+
+    obj = resolve("10x / 0.25", objset=BUILTIN)
+    store = calibration.CalibrationStore(None)
+    eng = live.LiveEngine(store, obj)
+    eng.sync_callbacks = True
+    h, w = 240, 320
+    flat = np.full((h, w), 160.0, np.float32)
+    flat[:, w // 2:] = 140.0
+    store.get(obj).flats[radiometric_key((h, w), eng.exposure)] = flat
+    img = np.full((h, w, 3), 100, np.uint8)
+    caps = []
+    eng.on_sweep = caps.append
+    eng.stop_frames = 3
+    eng.sm.override = kinematics.Override.Z
+    for i in range(20):
+        if i == 2:
+            assert eng.mark_stop()
+        eng.process_frame(img, i * 0.25, i + 1)
+    eng.sm.override = kinematics.Override.AUTO
+    eng.process_frame(img, 5.0, 21)
+    (cap,) = [c for c in caps if c.manual]
+    (stop,) = cap.stops
+    assert len(stop["seqs"]) == 3
+    assert stop["frame"][:, : w // 2] == pytest.approx(100 * 150 / 160, abs=1e-3)
+    assert stop["frame"][:, w // 2:] == pytest.approx(100 * 150 / 140, abs=1e-3)
+
+
+def test_gui_enter_marks_a_stop_and_marked_stops_are_reconstructed(window):
+    """With Stepped sweeps ticked, Start Z capture shows 'Stop reached (Enter)' and Enter asks the engine for a stop;
+    Finish hides it. A capture that holds marked stops is reconstructed from them (not from pause detection),
+    with true heights, and the result says the stops were marked by hand."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from microtopos.gui.main_window import STOP_BUTTON
+    from microtopos.live import SweepCapture
+
+    app, w = window
+    cap0, _, (_, _, step), sim, obj = _marked_capture()
+    w.cmb_obj.setCurrentText(obj.name)
+    w.sp_step_div.setValue(1)
+    w.sp_knob.setValue(round(step, 3))
+    w._knob_edited()
+    w.chk_stepped.setChecked(True)
+    w.chk_autorec.setChecked(False)  # the simulator's own sweep from Start/Finish below is kept, not built
+    assert not w.btn_stop.isVisible()
+    w._toggle_manual()  # Start Z capture
+    app.processEvents()
+    assert w.btn_stop.isVisible() and w.btn_stop.text() == STOP_BUTTON
+    QTest.keyClick(w, Qt.Key_Return)
+    assert w.engine.stop_busy
+    w._toggle_manual()  # Finish
+    app.processEvents()
+    assert not w.btn_stop.isVisible()
+    frames = [s["frame"].astype(np.uint8) for s in cap0.stops] * 2  # pause detection would see other stops
+    cap = SweepCapture(frames, None, (0.0, 0.0), obj.name, frames[0].shape, True, 1.0, manual=True,
+                       seqs=list(range(len(frames))), optics=obj, stops=cap0.stops)
+    w._reconstruct(cap)
+    assert _wait(app, lambda: w.result is not None and not w.jobs), w.recent_messages
+    r = w.result
+    assert r["stepped_marked"] == len(cap0.stops)
+    assert f"{len(cap0.stops)} stops marked by hand" in r["z_source"]
+    assert abs(_slope_r(r, sim)[0] * step / round(step, 3) - 1) <= 0.05
 
 def _cap(frames, obj, *, manual, completeness):
     from microtopos.live import SweepCapture

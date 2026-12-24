@@ -341,6 +341,8 @@ def z_key(r: dict) -> str:
     return _scale_key(r) + (CURVATURE_KEY if (r.get("field_curvature") or {}).get("applied") else "")
 
 
+# the layers of the Height tab, in the order of its list
+HEIGHT_LAYERS = {"sl_surface": "Filtered height", "height": "Unfiltered height", "confidence": "Confidence"}
 CURVATURE_KEY = "|field curvature corrected"
 
 
@@ -430,6 +432,7 @@ class MainWindow(QMainWindow):
         self.sr_result = None
         self.last_mosaic_version = -1
         self.history: list[dict] = []
+        self._profile: tuple | None = None  # distance, x, y (µm) and value of every point of the plotted profile
         self._result_t = -1e9
         self.loaded_mosaic = None
         self.current_hmosaic = None
@@ -793,7 +796,7 @@ class MainWindow(QMainWindow):
     def _height_bar(self):
         h = FlowBar()
         self.cmb_height = QComboBox()
-        self.cmb_height.addItems(["Filtered height", "Unfiltered height", "Confidence"])
+        self.cmb_height.addItems(list(HEIGHT_LAYERS.values()))
         self.cmb_height.setAccessibleName("Displayed layer")
         self.cmb_height.setToolTip("Filtered height uses the selected form removal and S/L filters. "
                                    "Unfiltered height shows the measured surface before those steps.")
@@ -1746,6 +1749,7 @@ class MainWindow(QMainWindow):
         export_menu.addAction("Gwyddion height map (.gsf)…", self._export_gsf)
         export_menu.addAction("TIFF height map…", self._export_tiff)
         export_menu.addAction("STL surface mesh…", self._export_stl)
+        export_menu.addAction("Profile (.csv)…", self._export_profile)
         export_menu.addSeparator()
         export_menu.addAction("Report bundle…", QKeySequence("Ctrl+E"), self._export_report)
 
@@ -3702,6 +3706,7 @@ class MainWindow(QMainWindow):
         ok = (xs >= 0) & (xs < data.shape[1] - 1) & (ys >= 0) & (ys < data.shape[0] - 1)
         prof = np.full(n, np.nan, np.float32)
         if not ok.any():  # outside the image: nothing stale may remain
+            self._profile = None
             self.prof_curve.setData([], [])
             self.prof_label.setText("The profile line is outside the image.")
             return
@@ -3709,6 +3714,7 @@ class MainWindow(QMainWindow):
                              ys[ok].astype(np.float32).reshape(1, -1), cv2.INTER_LINEAR).ravel()
         dist = np.hypot(xs - x0, ys - y0) * um
         self.prof_curve.setData(dist, prof, connect="finite")
+        self._profile = (dist, xs * um, ys * um, prof)  # what is plotted, for the export
         v = prof[np.isfinite(prof)]
         if mode == 2:
             self.prof_label.setText(f"Confidence along {dist[-1]:.1f} µm: mean {np.mean(v):.2f}" if v.size
@@ -3966,21 +3972,48 @@ class MainWindow(QMainWindow):
         if not (self._need_result() and (p := path or self._save_path(title, name, filt))):
             return None
         r = self.result
-        if path is None and not self._confirm_export(p, what, units.label(r["z_unit"]), invalid):
+        # the height layer the Height tab shows; the control socket documents the filtered one
+        shown = "height" if path is None and self.cmb_height.currentIndex() == 1 else "sl_surface"
+        if path is None and not self._confirm_export(p, f"{HEIGHT_LAYERS[shown]}: {what}", units.label(r["z_unit"]), invalid):
             return None
-        prov = {k: r.get(k) for k in ("label", "result_id", "objective", "z_status", "z_orientation",
-                                      "lateral_status", "form_name", "lambda_s_um", "lambda_c_um", "timestamp",
-                                      "field_curvature")}
-        prov["software"] = f"MicroTopos {__version__}"
         try:
-            paths = export.export_height(p, fmt, r["sl_surface"], r["um_per_px"], r["z_unit"], prov,
-                                         f"MicroTopos {r['objective']} {r.get('z_status')}",
+            paths = export.export_height(p, fmt, r[shown], r["um_per_px"], r["z_unit"], self._provenance(shown),
+                                         f"MicroTopos {r['objective']} {r.get('z_status')}"
+                                         + (" unfiltered" if shown == "height" else ""),
                                          overwrite=overwrite)
             self.notify(f"Saved {paths[0]} (+ mask and provenance)", "success")
             return paths
         except (OSError, UnicodeEncodeError, ValueError) as e:
             self.notify(f"Export failed, nothing written: {e}", "danger")
             return None
+
+    def _provenance(self, layer: str) -> dict:
+        """What an export of `layer` (a HEIGHT_LAYERS key) of the selected result records about it. Form removal and
+        the filters are left out where they were not applied."""
+        r = self.result
+        keys = ["label", "result_id", "objective", "z_status", "z_orientation", "lateral_status", "timestamp",
+                "field_curvature", "height_tools"]
+        if layer == "sl_surface":
+            keys += ["form_name", "lambda_s_um", "lambda_c_um"]
+        return {"layer": HEIGHT_LAYERS[layer], **{k: r.get(k) for k in keys}, "software": f"MicroTopos {__version__}"}
+
+    def _export_profile(self):
+        """File › Export › Profile (.csv)…: the plotted profile, point by point, with its provenance beside it."""
+        if not self._need_result():
+            return
+        if self._profile is None:
+            self.notify("The profile line is outside the image: nothing to export.", "warning")
+            return
+        p = self._save_path("Export profile", "profile.csv", "CSV (*.csv)")
+        if not p:
+            return
+        layer = list(HEIGHT_LAYERS)[self.cmb_height.currentIndex()]
+        column = "confidence" if layer == "confidence" else f"height_{units.canon(self.result['z_unit'])}"
+        try:
+            paths = export.export_profile(p, *self._profile, column, self._provenance(layer))
+            self.notify(f"Saved {paths[0]} (+ provenance)", "success")
+        except OSError as e:
+            self.notify(f"Export failed, nothing written: {e}", "danger")
 
     def _export_still(self):
         sr = self.sr_result
@@ -4007,11 +4040,11 @@ class MainWindow(QMainWindow):
             self.notify(f"Export failed, nothing written: {e}", "danger")
 
     def _export_gsf(self):
-        self._export("gsf", "Export Gwyddion field", "height.gsf", "GSF (*.gsf)", "Filtered height map, Gwyddion .gsf",
+        self._export("gsf", "Export Gwyddion field", "height.gsf", "GSF (*.gsf)", "Gwyddion .gsf",
                      "filled with the median in the .gsf (Gwyddion needs a value); the mask records them")
 
     def _export_tiff(self):
-        self._export("tif", "Export float TIFF", "height.tif", "TIFF (*.tif)", "Filtered height map, 32-bit float TIFF",
+        self._export("tif", "Export float TIFF", "height.tif", "TIFF (*.tif)", "32-bit float TIFF",
                      "NaN")
 
     def _export_stl(self):

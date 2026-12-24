@@ -381,7 +381,7 @@ Tabs: Live (with in-focus outlines and magenta stripes on clipped pixels; "Move 
 overlay, or heights alone; live camera box), All-in-focus (with grain boundaries,
 experimental super-resolution), Height (height / raw / confidence, profile tool), 3D, Report.
 Exports: Gwyddion `.gsf`, 32-bit TIFF (NaN = no depth), binary STL (visualisation), each with a validity mask and
-a provenance JSON; report bundle (strict JSON, CSV, PNG, mask), written completely or not at all; versioned
+a provenance JSON, of the filtered or the unfiltered height, as displayed; the profile as CSV; report bundle (strict JSON, CSV, PNG, mask), written completely or not at all; versioned
 session files (schema 2), also for a mosaic alone.
 
 ## Pipeline

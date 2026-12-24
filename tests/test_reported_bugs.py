@@ -494,3 +494,44 @@ def test_gui_fixes_offscreen(tmp_path, monkeypatch):
     finally:
         w.close()
         app.processEvents()
+
+
+def _manual_capture_after(movement_frames: int, still_frames: int):
+    """Feed a focus movement (the auto detector sees it), `still_frames` frames of no movement, then Start Z capture,
+    10 frames, Finish. Returns the Start frame's number and the manual capture."""
+    obj = objectives.default_set().objectives[1]
+    eng = live.LiveEngine(calibration.CalibrationStore(None), obj)
+    eng.sync_callbacks = True
+    caps = []
+    eng.on_sweep = caps.append
+    sim = SimulatorSource(2, obj, 640, 480)
+    zs = sim.sim.sweep_trajectory(n_frames=40)
+    seq = 0
+
+    def feed(z):
+        nonlocal seq
+        seq += 1
+        sim.sim.focus_z_um = float(z)
+        eng.process_frame(sim.sim.render()[0], seq * 0.04, seq)
+
+    for z in [zs[0]] * 15 + list(zs[:movement_frames]) + [zs[movement_frames - 1]] * still_frames:
+        feed(z)
+    start = seq + 1
+    eng.sm.override = kinematics.Override.Z
+    for _ in range(10):
+        feed(zs[movement_frames - 1])
+    eng.sm.override = kinematics.Override.AUTO
+    feed(zs[movement_frames - 1])
+    manual = [c for c in caps if c.manual]
+    assert len(manual) == 1
+    return start, manual[0]
+
+
+@pytest.mark.parametrize(("movement", "still"), [(20, 6), (14, 0)],
+                         ids=["an-incomplete-movement-just-ended", "a-movement-still-under-way"])
+def test_start_z_capture_never_takes_in_an_earlier_focus_movement(movement, still):
+    """Start Z capture begins a new capture: a focus movement before it (the user turning down to the start point),
+    whether it ended moments ago or is still under way, is not part of it. Only the pre-roll, at most PREROLL frames
+    from just before the press, is."""
+    start, cap = _manual_capture_after(movement, still)
+    assert min(cap.seqs) >= start - live.PREROLL, (start, cap.seqs[:5])

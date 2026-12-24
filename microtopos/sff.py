@@ -225,6 +225,82 @@ def find_plateaus(frames, min_still: int = PLATEAU_MIN_STILL) -> Plateaus:
     return Plateaus(runs, d1 / thr, noise, moves)
 
 
+def turn_times(runs: list[tuple[int, int]], positions) -> tuple[np.ndarray, float]:
+    """Time from the end of each pause of a stepped sweep to the start of the next (from its last frame to the next
+    one's first, so one frame interval when nothing turned between them), and that frame interval (the median
+    spacing of `positions`)."""
+    pos = np.asarray(positions, np.float64)
+    starts = np.array([pos[a] for a, _ in runs])
+    ends = np.array([pos[b - 1] for _, b in runs])
+    frame = float(np.median(np.diff(pos))) if len(pos) > 1 else 0.0
+    return starts[1:] - ends[:-1], frame
+
+
+def without_turn(runs: list[tuple[int, int]], positions) -> np.ndarray:
+    """For each pair of neighbouring pauses, whether no frame was taken between them (a pause that a noise spike or
+    a settling stage split in two): the one case where two pauses are certainly one stop."""
+    turns, frame = turn_times(runs, positions)
+    return turns <= 1.5 * frame
+
+
+def place_unseen_stops(runs: list[tuple[int, int]], positions, n_stops: int) -> np.ndarray:
+    """Stop number (0 .. n_stops - 1) of each pause of a stepped sweep whose total number of stops is known (from a
+    dial indicator's travel).
+
+    The pauses found in the images (sff.find_plateaus) need not be the stops made: where nothing in the view is near
+    focus a turn changes the images too little, so the pauses on either side merge into one long still run or none
+    is found at all; and a noise spike can split one pause in two. The capture times say how many stops each
+    stretch held. With T the typical stop-and-turn cycle (the median time from the start of one pause to the start
+    of the next) and P the typical pause (median length), the time from the start of one pause to the start of the
+    next holds t / T steps (a long pause that merged stops nobody saw, and the turns hidden in it, included). The
+    first and the last pause may last any time: the hand rests there before the first turn and before Finish, or
+    stops nobody saw merged into them, and either way the stops they hold shift every pause alike. So the first
+    pause counts as a typical one ending where it ends (the gap after it is measured from P before its end), and
+    the stops before it number anything between the time before it and the time before its last P, over T; after
+    the last pause, anything between (the time after its start) / T - 1 and (the time after its end + P) / T - 1.
+    The stop numbers are the non-decreasing integers 0 .. n_stops - 1 whose steps match those times best in least
+    squares (dynamic programming over pauses and stop numbers). Two pauses get the same number (one pause split in
+    two) when the second came about half a cycle or less after the first and no turn separates them: that choice
+    also costs ((turn time - one frame) / typical turn)^2, the turn time being from the end of one to the start of
+    the next. A stop placed in the wrong gap between pauses changes the heights
+    across that gap by one step. `positions` is the capture time of each frame in any unit (camera frame numbers).
+    """
+    p = len(runs)
+    if p < 2 or n_stops < 1:
+        return np.arange(p)
+    pos = np.asarray(positions, np.float64)
+    starts = np.array([pos[a] for a, _ in runs])
+    ends = np.array([pos[b - 1] for _, b in runs])  # last frame of each pause
+    cycle = float(np.median(np.diff(starts)))
+    rest = float(np.median(ends - starts))
+    if not cycle > 0:
+        return np.arange(p)
+    first = ends[0] - rest  # where the first pause would start if it were a typical one
+    gaps = np.diff(np.concatenate(([first], starts[1:]))) / cycle
+    turns, frame = turn_times(runs, pos)  # one frame when nothing turned
+    turn = max(float(np.median(turns)) - frame, frame, 1e-9)
+    split = ((turns - frame) / turn) ** 2  # the cost of calling two pauses one stop
+
+    def outside(x, ends_of_range):  # squared distance of x from the range [lo, hi]
+        lo, hi = min(ends_of_range), max(ends_of_range)
+        return np.maximum(np.maximum(lo - x, x - hi), 0.0) ** 2
+
+    s = np.arange(n_stops)
+    cost = outside(s, ((starts[0] - pos[0]) / cycle, (first - pos[0]) / cycle))
+    back = np.zeros((p, n_stops), int)
+    for k, g in enumerate(gaps, start=1):
+        step = s[:, None] - s[None, :]  # [new, previous]
+        total = np.where(step >= 0, cost[None, :] + (g - step) ** 2 + np.where(step == 0, split[k - 1], 0.0), np.inf)
+        back[k] = np.argmin(total, axis=1)
+        cost = total[s, back[k]]
+    cost = cost + outside(n_stops - 1 - s, ((pos[-1] - starts[-1]) / cycle - 1, (pos[-1] - ends[-1] + rest) / cycle - 1))
+    out = np.empty(p, int)
+    out[-1] = int(np.argmin(cost))
+    for k in range(p - 1, 0, -1):
+        out[k - 1] = back[k, out[k]]
+    return out
+
+
 def drop_pauses(tiles: np.ndarray, rel: float = 0.25) -> np.ndarray:
     """Indices to keep when z is unknown: consecutive frames whose tile vectors barely change are a pause."""
     v = np.log(tiles + 1e-6)

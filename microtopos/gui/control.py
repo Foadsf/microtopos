@@ -34,6 +34,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QAbstractButton
 
 from ..ctl import runtime_dir, server_name
+from ..kinematics import Override
 
 _log = logging.getLogger(__name__)
 MAX_REQUEST = 1 << 20
@@ -165,14 +166,19 @@ class ControlServer(QObject):
             "result_z": {**{k: (w.result or {})[k] for k in ("z_mode", "z_status", "z_step_um", "z_source",
                                                                "z_orientation", "frames_in") if k in (w.result or {})},
                          **({"pauses": len(w.result["stepped_pauses"])} if "stepped_pauses" in (w.result or {})
+                            else {}),
+                         **({"marked_stops": w.result["stepped_marked"]} if "stepped_marked" in (w.result or {})
                             else {})},
+            "stops_marked": w.engine.stops_marked if w.engine.sm.override == Override.Z else None,
+            "stop_busy": w.engine.stop_busy,
             "objective": w.obj.name,
             "objectives": [w.cmb_obj.itemText(i) for i in range(w.cmb_obj.count())],
             "tab": w.tabs.tabText(w.tabs.currentIndex()),
             "recording": bool(getattr(src, "recording", False)),
             "recording_frames": getattr(src, "rec_frames", 0),
             "recording_dir": str(getattr(src, "rec_dir", "") or "") or None,
-            "engine": {"state": str(s.state), "seq": s.seq, "error": getattr(s, "engine_error", None)},
+            "engine": {"state": str(s.state), "seq": s.seq, "error": getattr(s, "engine_error", None),
+                       "focus_channel": w.engine.focus_channel},
             "mosaic": {"keyframes": len(m.keyframes), "insets": len(m.insets), "areas": m.areas, "lost": m.lost,
                        "hold": s.mosaic_hold},
             "camera": {"readback": dict(getattr(src, "readback", {}) or {}),
@@ -275,10 +281,20 @@ class ControlServer(QObject):
         self.w._apply_result_z(r, float(travel_um), label, bool(keep))
         return {"result": r.get("label"), "travel_um": float(travel_um), "direction": label, "keep": bool(keep)}
 
-    def cmd_stepped(self, on: bool | None = None, divisions: int | None = None, knob_um: float | None = None):
-        """Stepped sweeps on/off, divisions per step, and a typed knob scale (µm per division; ESTIMATED). Returns the
-        settings and the knob's status and source."""
+    def cmd_stepped(self, on: bool | None = None, divisions: int | None = None, knob_um: float | None = None,
+                    travel_mm: float | None = None, frames_per_stop: int | None = None):
+        """Stepped sweeps on/off, divisions per step, a typed knob scale (µm per division; ESTIMATED), and the last
+        sweep's dial travel in mm (0 = not given; used by the next Reconstruct last sweep), and the frames averaged at
+        each stop marked with Enter. Returns the settings and the knob's status and source."""
         w = self.w
+        if frames_per_stop is not None:
+            if not w.sp_stop_frames.minimum() <= int(frames_per_stop) <= w.sp_stop_frames.maximum():
+                return False, f"frames_per_stop must be {w.sp_stop_frames.minimum()}..{w.sp_stop_frames.maximum()}"
+            w.sp_stop_frames.setValue(int(frames_per_stop))
+        if travel_mm is not None:
+            if not 0 <= float(travel_mm) <= w.sp_travel.maximum():
+                return False, f"travel_mm must be 0..{w.sp_travel.maximum():g} (0 = not given)"
+            w.sp_travel.setValue(float(travel_mm))
         if divisions is not None:
             if not 1 <= int(divisions) <= 200:
                 return False, "divisions must be 1..200"
@@ -292,6 +308,7 @@ class ControlServer(QObject):
             w.chk_stepped.setChecked(bool(on))
         um, status, src = w.knob()
         return {"stepped": w.chk_stepped.isChecked(), "divisions": w.sp_step_div.value(), "knob_um_per_div": um,
+                "dial_travel_mm": w.sp_travel.value() or None, "frames_per_stop": w.engine.stop_frames,
                 "knob_status": status, "knob_source": src, "knob_label": w.lbl_knob.text()}
 
     def cmd_step_height(self, a: list, b: list, result: str | None = None):
@@ -360,7 +377,8 @@ class ControlServer(QObject):
         if not p.parent.is_dir():
             return False, f"folder {p.parent} does not exist"
         title, what, invalid = kinds[fmt]
-        paths = self.w._export(fmt, title, p.name, "", what, invalid, path=str(p), overwrite=False)
+        writer_fmt = {"tiff": "tif"}.get(fmt, fmt)  # export.export_height's name for the format
+        paths = self.w._export(writer_fmt, title, p.name, "", what, invalid, path=str(p), overwrite=False)
         if not paths:
             return False, "nothing written (no result selected, or the write failed: see recent_messages)"
         return {"written": [str(x) for x in paths]}
@@ -377,6 +395,29 @@ class ControlServer(QObject):
             w.sl_exp.setValue(int(value))
             w._apply_exposure()
         return {"auto": w.chk_autoexp.isChecked(), "value": w.sl_exp.value()}
+
+    def cmd_size(self, size: str):
+        """Capture size 'WxH' of the current camera, as the Capture size list (the camera reopens at that size)."""
+        w = self.w
+        sizes = [w.cmb_res.itemText(i) for i in range(w.cmb_res.count())]
+        if w.camera_mode.isHidden():
+            return False, "the current source has no capture sizes"
+        if size not in sizes:
+            return False, f"size must be one of {sizes}"
+        w.cmb_res.setCurrentText(size)  # currentIndexChanged reopens the camera at that size
+        return {"size": w.cmb_res.currentText()}
+
+    def cmd_gain(self, value: float):
+        """Analog gain (1..15.75) of a camera whose gain can be set; as the Gain box in Advanced camera settings."""
+        w = self.w
+        rng = getattr(w.source, "gain_range", None)
+        if rng is None:
+            return False, "the current source has no settable gain"
+        lo, hi = rng()
+        if not lo <= float(value) <= hi:
+            return False, f"gain must be within {lo}..{hi}"
+        w.sp_gain.setValue(float(value))  # valueChanged applies it and stores the setting
+        return {"gain": w.sp_gain.value()}
 
     def cmd_screenshot(self, path: str):
         """Render the window itself to a PNG (no desktop capture, works on any display)."""

@@ -147,11 +147,13 @@ class StateMachine:
 
         if self.override != Override.AUTO:
             forced = {Override.PAN: State.PAN, Override.Z: State.Z_SWEEP, Override.PAUSE: State.DWELL}[self.override]
-            if forced != self.state:
+            # Start Z capture always opens a new sweep: one the detector already saw under way ends here
+            new_manual = self.override == Override.Z and self._prev_override != Override.Z
+            if forced != self.state or new_manual:
                 if self.state == State.Z_SWEEP:
                     events.append(Event("sweep_ended", {"manual": self._prev_override == Override.Z}))
                 if forced == State.Z_SWEEP:
-                    events.append(Event("sweep_started", {}))
+                    events.append(Event("sweep_started", {"manual": self.override == Override.Z}))
                 self.state = forced
             return self.state, feats, events
 

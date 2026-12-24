@@ -1,0 +1,8 @@
+# MicroTopos: let the logged-in user open USB microscope cameras that MicroTopos drives from user space (libusb).
+# Install:  sudo cp 70-microtopos-usb-cameras.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+# The file name must sort before 73-seat-late.rules for TAG+="uaccess" to take effect.
+
+# ToupTek-family USB 2.0 camera on a Cypress FX2 bridge, sold as "BMS" / UCMOS03100KPA (04b4:1506)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04b4", ATTR{idProduct}=="1506", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+# ToupTek UCMOS03100KPA under ToupTek's own vendor id (AmScope MU300)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0547", ATTR{idProduct}=="6310", TAG+="uaccess", MODE="0660", GROUP="plugdev"

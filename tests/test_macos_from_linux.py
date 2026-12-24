@@ -126,7 +126,9 @@ def test_qt_keeps_what_is_loaded_and_nothing_else(tools, tmp_path):
     core = side / "Qt/lib/QtCore.framework"
     assert os.readlink(core / "Versions/Current") == "A"
     assert os.readlink(core / "QtCore") == "Versions/Current/QtCore"
-    assert (core / "Resources").is_symlink() and (core / "Resources/Info.plist").read_text() == "core"
+    # the target is compared, not followed: Windows cannot follow a link written the way macOS needs it
+    assert os.readlink(core / "Resources") == "Versions/Current/Resources"
+    assert (core / "Versions/A/Resources/Info.plist").read_text() == "core"
 
 
 def test_the_zip_keeps_links_and_execute_permission(tools, tmp_path):

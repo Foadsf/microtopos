@@ -136,7 +136,7 @@ Diagnostics:: frame rate, frame-to-frame shift in pixels, correlation, the sharp
 
 == Sessions and exports
 
-Choose *Open session* or *Save session* from *File*. Under menu:File[Export], choose *.gsf* (Gwyddion), *TIFF* (32-bit float heights, NaN where there is no depth), *STL* (a visualisation mesh, not a measurement archive). Every height export writes a validity mask (`name.mask.png`) and a provenance file (`name.json`) beside it, and a confirmation first says what will be written. *Report bundle* writes a folder with `report.json`, `summary.csv`, `edf.png`, `confidence.png` and `valid_mask.png`. The files are written complete or not at all.
+Choose *Open session* or *Save session* from *File*. Under menu:File[Export], choose *.gsf* (Gwyddion), *TIFF* (32-bit float heights, NaN where there is no depth), *STL* (a visualisation mesh, not a measurement archive). They write the height layer the Height tab shows: *Filtered height*, or *Unfiltered height* from before form removal and the S- and L-filters, for processing elsewhere. While it shows *Confidence* they write the filtered height. *Profile (.csv)* writes the plotted profile of the shown layer: distance, position and value of each point, with an empty cell where there is no depth. Every height export writes a validity mask (`name.mask.png`) and a provenance file (`name.json`) beside it, and a confirmation first says which layer will be written. *Report bundle* writes a folder with `report.json`, `summary.csv`, `edf.png`, `confidence.png` and `valid_mask.png`. The files are written complete or not at all.
 
 [#import-stack]
 === Importing a focus stack

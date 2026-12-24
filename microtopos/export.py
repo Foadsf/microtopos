@@ -236,6 +236,20 @@ def write_float32_tiff(filepath: Path | str, height_map: np.ndarray, pixel_um: f
     _atomic_bytes(filepath, buf.getvalue())
 
 
+def export_profile(path: Path | str, distance_um: np.ndarray, x_um: np.ndarray, y_um: np.ndarray, value: np.ndarray,
+                   column: str, provenance: dict) -> list[Path]:
+    """A profile as CSV (one row per point; an empty cell where there is no value) and its provenance JSON."""
+    path = Path(path)
+    buf = io.StringIO()
+    wr = csv.writer(buf, lineterminator="\n")
+    wr.writerow(["distance_um", "x_um", "y_um", column])
+    for *where, v in zip(distance_um, x_um, y_um, value, strict=True):
+        wr.writerow([*(f"{w:.6g}" for w in where), f"{v:.7g}" if np.isfinite(v) else ""])
+    info = {"file": path.name, "format": "csv", "points": len(value), "start_um": [x_um[0], y_um[0]],
+            "end_um": [x_um[-1], y_um[-1]], **provenance}
+    return [_atomic_bytes(path, buf.getvalue().encode("utf-8")), write_sidecar(path.with_suffix(".json"), info)]
+
+
 def export_still(path: Path | str, image: np.ndarray, um_per_px: float, provenance: dict,
                  colour: np.ndarray | None = None, colour_float: bool = False,
                  look: PictureLook | None = None) -> list[Path]:

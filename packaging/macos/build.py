@@ -26,6 +26,7 @@ import tarfile
 import tomllib
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import macho
@@ -51,7 +52,8 @@ PYSIDE_UNUSED = ("*.app", "*.pyi", "doc", "glue", "include", "scripts", "typesys
 STDLIB_UNUSED = ("config-3.12-darwin", "ensurepip", "idlelib", "lib2to3", "site-packages", "test", "tkinter",
                  "turtledemo", "turtle.py", "EXTERNALLY-MANAGED", "lib-dynload/_tkinter*", "lib-dynload/_test*")
 PACKAGES_UNUSED = ("bin", "pyqtgraph/examples", "pyqtgraph/jupyter", "numpy/f2py/tests", "*/tests", "*/*/tests",
-                   "*/*/*/tests", "*/*/*/*/tests")
+                   "*/*/*/tests", "*/*/*/*/tests", "OpenGL/DLLS",
+                   *(f"skimage/data/*.{ext}" for ext in ("gif", "jpg", "npy", "npz", "png", "tif")))  # sample pictures
 
 
 def fetch(spec: dict, folder: Path) -> Path:
@@ -242,8 +244,9 @@ def build(arch: str) -> Path:
     print("== signature (ad-hoc)")
     # Each library first: cutting out one processor or stripping leaves some with no valid signature of their own, and
     # Apple silicon refuses to load those. Then the bundle, which seals every file.
-    for p in macho_files(contents / "Resources"):
-        subprocess.run([str(rcodesign), "sign", str(p)], check=True, capture_output=True)
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+        list(pool.map(lambda p: subprocess.run([str(rcodesign), "sign", str(p)], check=True, capture_output=True),
+                      macho_files(contents / "Resources")))
     subprocess.run([str(rcodesign), "sign", str(app)], check=True)
 
     target = ROOT / "release" / f"microtopos-{version}-macos-{arch}.zip"

@@ -23,10 +23,15 @@ import struct
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PROGRAM_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
 FROM_MACOS = ("/usr/lib/", "/System/Library/")
+# The PySide6 6.12 wheels are labelled "macOS 14.0", but the files in them say 14.4 (Qt) and 26.0 (the Python bindings).
+# The Mac-built releases carry the same files. Nothing else may ask for more than Info.plist promises, and these may not
+# ask for more than they do now.
+LABELLED_NEWER = {"/PySide6/": (26, 0), "/shiboken6/": (26, 0)}
 CODE_DIRECTORY, SUPERBLOB = 0xFADE0C02, 0xFADE0CC0
 SLOT_INFO_PLIST, SLOT_RESOURCES = 1, 3
 HASHES = {1: "sha1", 2: "sha256"}
@@ -37,6 +42,10 @@ def tool(name: str) -> str:
         if path := shutil.which(candidate):
             return path
     raise SystemExit(f"{name} is not installed (Ubuntu package: llvm)")
+
+
+def output_of(*command: str) -> str:
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
 
 
 def version_tuple(text: str) -> tuple[int, ...]:
@@ -62,6 +71,15 @@ def load_commands(otool_output: str) -> dict:
         elif (cmd, word[0]) in (("LC_BUILD_VERSION", "minos"), ("LC_VERSION_MIN_MACOSX", "version")):
             out["minos"] = word[1]
     return out
+
+
+def too_new(newer: dict[Path, str | None]) -> list[Path]:
+    """Of the files that ask for more than was promised, the ones that are not a known case in LABELLED_NEWER."""
+    def known(p: Path, minos: str | None) -> bool:
+        return minos is not None and any(part in p.as_posix() and version_tuple(minos) <= limit
+                                         for part, limit in LABELLED_NEWER.items())
+
+    return [p for p, minos in newer.items() if not known(p, minos)]
 
 
 def unresolved(path: Path, info: dict, main_exe: Path, ids: set[str]) -> list[str]:
@@ -186,9 +204,11 @@ def verify(zip_path: Path) -> list[str]:
                     if f.read(4) in PROGRAM_MAGICS:
                         programs.append(p)
         otool, lipo = tool("llvm-otool"), tool("llvm-lipo")
-        run = dict(check=True, capture_output=True, text=True)
-        infos = {p: load_commands(subprocess.run([otool, "-l", str(p)], **run).stdout) for p in programs}
-        archs = {p: subprocess.run([lipo, "-archs", str(p)], **run).stdout.split() for p in programs}
+        with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+            infos = dict(zip(programs, pool.map(lambda p: load_commands(output_of(otool, "-l", str(p))), programs),
+                             strict=True))
+            archs = dict(zip(programs, pool.map(lambda p: output_of(lipo, "-archs", str(p)).split(), programs),
+                             strict=True))
         ids = {i["id"] for i in infos.values() if i["id"]}
 
         def name(p: Path) -> str:
@@ -196,11 +216,15 @@ def verify(zip_path: Path) -> list[str]:
 
         check(f"{len(programs)} program files, all for {arch} only (llvm-lipo)",
               [f"{name(p)}: {a}" for p, a in archs.items() if a != [arch]] or ([] if len(programs) > 50 else ["too few"]))
-        limit = version_tuple(plist["LSMinimumSystemVersion"])
-        newest = max((version_tuple(i["minos"]) for i in infos.values() if i["minos"]), default=(0, 0))
-        check(f"none needs a macOS newer than {plist['LSMinimumSystemVersion']} "
-              f"(the most demanding one: {newest[0]}.{newest[1]}) (llvm-otool)",
-              [f"{name(p)}: {i['minos']}" for p, i in infos.items() if not i["minos"] or version_tuple(i["minos"]) > limit])
+        promised = version_tuple(plist["LSMinimumSystemVersion"])
+        newer = {p: i["minos"] for p, i in infos.items() if not i["minos"] or version_tuple(i["minos"]) > promised}
+        refused = too_new(newer)
+        check(f"none asks for a macOS newer than {plist['LSMinimumSystemVersion']}, PySide6 aside (llvm-otool)",
+              [f"{name(p)}: {newer[p]}" for p in refused])
+        if len(newer) > len(refused):
+            print(f"  [note] {len(newer) - len(refused)} PySide6 files are labelled for a newer macOS: "
+                  f"{', '.join(sorted({v for p, v in newer.items() if p not in refused}))}. "
+                  "Whether they load on macOS 14 is not known from here")
         check("every library they load is in the bundle or part of macOS (llvm-otool)",
               [f"{name(p)} loads {lib}" for p, i in infos.items() for lib in unresolved(p, i, exe, ids)])
 

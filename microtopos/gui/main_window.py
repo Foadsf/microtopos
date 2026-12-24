@@ -1739,6 +1739,7 @@ class MainWindow(QMainWindow):
     # ================================================================== theme & shortcuts
     def _build_menus(self):
         file = self.menuBar().addMenu("&File")
+        file.addAction("Open &recording…", self._open_recording)
         file.addAction("&Open session…", QKeySequence.Open, self._load_session)
         file.addAction("&Save session…", QKeySequence.Save, self._save_session)
         file.addSeparator()
@@ -1866,7 +1867,40 @@ class MainWindow(QMainWindow):
             self.settings.setValue("resolution", size)
             self._on_source(self.cmb_source.currentIndex())
 
-    def _on_source(self, idx: int):
+    def _open_recording(self):
+        """File › Open recording…: play a recorded folder as the source, as `--replay` does at launch. The folder is
+        read before the present source is stopped, so a folder that is no recording changes nothing."""
+        d = QFileDialog.getExistingDirectory(self, "Open recording (a folder with frames.json)",
+                                             self.settings.value("rec_dir", str(Path.cwd() / "recordings")))
+        if not d:
+            return
+        try:
+            player = ReplaySource(d)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.notify(f"Recording not opened: {e}", "warning")
+            return
+        combo, before = self.cmb_source, self.replay
+        idx = next((i for i in range(combo.count()) if combo.itemData(i) == "replay"), combo.count())
+        combo.blockSignals(True)
+        if idx == combo.count():
+            combo.addItem("", "replay")
+        combo.setItemText(idx, f"Recording: {d}")
+        combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+        self.replay = d
+        self._on_source(idx, player)
+        if self.source is not player:  # the old source did not stop: _on_source kept it and said so
+            self.replay = before
+            if before:
+                combo.setItemText(idx, f"Recording: {before}")
+            else:
+                combo.removeItem(idx)
+            return
+        self.tabs.setCurrentIndex(0)
+        self.notify(f"Playing {player.total_frames} frames of {d}." + "".join(f" Note: {w}." for w in player.warnings),
+                    "warning" if player.warnings else "success")
+
+    def _on_source(self, idx: int, player: ReplaySource | None = None):
         _log.info("source selected: %s", self.cmb_source.itemText(idx))
         self._ae_active = False
         self._cancel_rotation_measure()
@@ -1890,7 +1924,7 @@ class MainWindow(QMainWindow):
             self.source = self.sim_source
         elif info == "replay":
             self.sim_source = None
-            self.source = ReplaySource(self.replay)
+            self.source = player or ReplaySource(self.replay)
         else:
             modes = camera_modes(info)
             self.cmb_res.blockSignals(True)

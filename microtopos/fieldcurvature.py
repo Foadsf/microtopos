@@ -10,11 +10,12 @@ What the reference holds and what it cannot:
   * The surface is a paraboloid, bowl_um * r^2 with r the distance from the image centre in half image widths. How the
     flat surface was tilted on the stage cannot be told from a tilt of the focal surface (nor, for a paraboloid, from
     an optical axis beside the image centre), so tilt is never part of a reference and is left to levelling, as before.
-    One coefficient, because more did not help: with the ToupTek camera at 4x/0.10, four stepped sweeps (a blade on a
-    caliper beam three times, a turned comparator; 19-21 December 2026) gave bowl_um = 104, 105, 124 and 107. The
-    bowl of any one of them, subtracted from any other, brought the spread of the levelled map from 18-40 um down to
-    5-9 um; adding r^4 changed that by under 0.5 um, and separate x^2, xy, y^2 terms carried the cylinder form of the
-    comparator over to the other maps.
+    One coefficient, because more did not help. Five stepped sweeps with the ToupTek camera at 4x/0.10 (a blade on a
+    caliper beam on 19 and twice on 20 December 2026, a turned comparator twice on 21 December) gave bowl_um = 104, 105,
+    115, 107 and 109, each +/- 2 to 3. The bowl of any one of them, subtracted from any other, brought the spread of
+    the levelled map (block medians) from about 20 um down to 4 on the beam and from 40 down to 8 on the comparator.
+    Adding r^4 changed that by at most 0.5 um; separate x^2, xy, y^2 terms carried the cylinder form of the comparator
+    over to the beam.
   * The curvature of the reference surface itself is taken for the optics and appears inverted in later maps, so it has
     to be flat to well below the heights to be measured. A cylinder is recognised and refused (MAX_ANISOTROPY); a
     surface curved alike in all directions cannot be told from the optics.
@@ -45,8 +46,8 @@ MAX_MISFIT_OF_BOWL = 0.15
 MAX_MISFIT_OF_DOF = 0.25
 MISFIT_BLOCKS = 12  # blocks across the width for that check
 # A bowl of the optics is the same in every direction, a cylinder is not. The two principal curvatures of the reference
-# surface may differ by this share of the bowl (or by MAX_MISFIT_OF_DOF of the depth of field): 9 and 11 % on the two
-# blade-and-beam sweeps that covered the field, 25 % on both maps of the cylindrical comparator.
+# surface may differ by this share of the bowl (or by MAX_MISFIT_OF_DOF of the depth of field): in those sweeps by 4 %
+# on the blade and beam that filled the field, and by 25 % on both maps of the cylindrical comparator.
 MAX_ANISOTROPY = 0.2
 
 

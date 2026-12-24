@@ -92,6 +92,8 @@ def run_gui_smoke(seconds: float = 60.0, out=print) -> bool:
 
     def live_stretch():
         w.tabs.setCurrentIndex(0)
+        assert w.p_live.data.ndim == 3 and "white balance" in w.lbl_live.text(), w.lbl_live.text()  # View: Picture
+        w.cmb_view.setCurrentIndex(2)  # the measured channel
         w.chk_stretch.setChecked(True)
         pump(app, 1)
         lo, hi = w.p_live.img.getLevels()
@@ -102,6 +104,7 @@ def run_gui_smoke(seconds: float = 60.0, out=print) -> bool:
         w.chk_stretch.setChecked(False)
         pump(app, 1)
         assert tuple(w.p_live.img.getLevels()) == (0, 255) and w._stretch is None
+        w.cmb_view.setCurrentIndex(0)
 
     step("live brightness stretch", live_stretch)
     n_before = len(results)

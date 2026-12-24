@@ -7,6 +7,7 @@ are delivered through callbacks, which the GUI marshals onto its own thread.
 from __future__ import annotations
 
 import collections
+import functools
 import logging
 import math
 import threading
@@ -84,13 +85,13 @@ class DwellStill:
     """The engine's still frames with what is needed to rebuild them from the camera data (LiveEngine.dwell_still)."""
     frames: list  # corrected luma, uint8, full resolution (what the live pipeline used)
     jpegs: list | None  # the camera's JPEG per frame (bytes or recorded .jpg path), when every frame has one
-    colour: list | None  # BGR frames when the engine ran in colour without JPEG data (simulator)
+    colour: list | None  # BGR frames when colour was kept and there is no JPEG data (simulator, raw Bayer camera)
     corrector: RadiometricCorrector | None  # dark/flat of this objective, size and exposure
     linearize: bool
     wb_gains: tuple[float, float, float] | None
     exposure: float | None
     objective: Objective | None
-    color_mode: bool = False  # the engine runs in colour: products return a colour image too
+    color_mode: bool = False  # products return a colour image too (LiveEngine.color_mode or colour_view)
     lateral_ca: object | None = None  # chromatic.LateralCA of the objective at this size, applied to colour only
     response: object | None = None  # measured camera response used when linearize is on (None: gamma 2.2)
 
@@ -162,10 +163,65 @@ class SweepBuffer:
         return len(self.frames)
 
 
+class ColourFrame:
+    """One camera frame for looking at, reduced to the preview's size when it is first needed."""
+
+    def __init__(self, bgr: np.ndarray, size: tuple[int, int], lateral_ca):
+        self._full, self.size, self._ca = bgr, size, lateral_ca
+
+    @functools.cached_property
+    def camera(self) -> np.ndarray:
+        """As the camera sent it: B, G, R, uint8; a grey frame has three equal channels."""
+        small, self._full = self._full, None
+        h, w = small.shape[:2]
+        if w >= 2 * self.size[0] and w % 2 == 0 and h % 2 == 0:  # halving first is several times faster
+            small = cv2.resize(small, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        if self.size[0] < w:
+            small = cv2.resize(small, self.size, interpolation=cv2.INTER_AREA)
+        return small if small.dtype == np.uint8 and small.ndim == 3 else bgr_to_rgb_u8(small)[..., ::-1].copy()
+
+    @functools.cached_property
+    def picture(self) -> np.ndarray:
+        """Without colour fringes, float32; B, G, R and a fourth channel that only makes OpenCV's warp faster."""
+        img = self.camera.astype(np.float32) if self._ca is None else self._ca.rescaled(*self.size).apply(self.camera)
+        return cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+
+
+class ColourView:
+    """The newest frames in colour, for looking at. The engine only passes references on; the work is done by whoever
+    asks (the window, when it draws), so the engine's lock is never held for a picture. Use from one thread."""
+
+    def __init__(self, frames: list[tuple[ColourFrame, np.ndarray]]):
+        self._frames = frames  # (frame, position), oldest first; more than one while the view is still
+
+    @property
+    def camera_bgr(self) -> np.ndarray:
+        """The newest frame as the camera sent it (ColourFrame.camera)."""
+        return self._frames[-1][0].camera
+
+    @functools.cached_property
+    def picture_bgr(self) -> np.ndarray:
+        """The mean of the frames, each moved onto the newest like LiveEngine._aligned_average, without colour fringes;
+        B, G, R, float32. Pixels a moved frame does not cover repeat its edge."""
+        newest, at = self._frames[-1]
+        if len(self._frames) == 1:
+            return cv2.cvtColor(newest.picture, cv2.COLOR_BGRA2BGR)
+        acc = np.zeros_like(newest.picture)
+        for frame, pos in self._frames:
+            d = at - pos
+            img = frame.picture
+            if max(abs(d[0]), abs(d[1])) > 0.05:  # px: less is not visible, and a stand nobody touches moves by 0.01
+                img = cv2.warpAffine(img, np.float32([[1, 0, d[0]], [0, 1, d[1]]]), frame.size,
+                                     flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            cv2.accumulate(img, acc)
+        return cv2.cvtColor(acc * np.float32(1.0 / len(self._frames)), cv2.COLOR_BGRA2BGR)
+
+
 @dataclass
 class Snapshot:
     preview: np.ndarray | None = None
     preview_rgb: np.ndarray | None = None  # colour preview matching `preview`, when colour mode is on
+    colour: ColourView | None = None  # the newest frames in colour, for looking at (LiveEngine.colour_view)
     state: State = State.DWELL
     fps_in: float = 0.0
     fps_proc: float = 0.0
@@ -209,6 +265,10 @@ class LiveEngine:
         # (FrameSource.focus_channel), by hand in batch use and tests
         self.focus_channel = "luma"
         self.color_mode = False  # when True, colour frames flow through SweepBuffer.color_frames and the RGB mosaic
+        # colour for looking at, whatever color_mode says: Snapshot.colour and the colour of still
+        # images (the last 16 still frames). The measurement never reads it; the window switches it on. It is apart
+        # from color_mode because that keeps every sweep frame in colour, 2 GB at 2046x1536.
+        self.colour_view = False
         # (B, G, R) gains applied to every colour output (preview, sweep colour frames, colour mosaic), never to luma:
         # the measurement, darks and flats stay independent of the white balance
         self.wb_gains: tuple[float, float, float] | None = None
@@ -255,7 +315,7 @@ class LiveEngine:
         # per dwell frame: the camera's JPEG (bytes or recorded .jpg path) and, without one, the colour frame
         self._dwell_jpeg = collections.deque(maxlen=16)
         self._dwell_bgr = collections.deque(maxlen=16)
-        self._avg = collections.deque(maxlen=8)  # (preview, position) of the last still frames, for the display
+        self._avg = collections.deque(maxlen=8)  # (preview, position, ColourFrame) of the last still frames, for the display
         self._avg_pos = np.zeros(2)
         self._bhist = collections.deque(maxlen=200)
         self._calib_req = None
@@ -746,7 +806,7 @@ class LiveEngine:
         acc = np.zeros((h, w), np.float64)
         cnt = np.zeros((h, w), np.float64)
         ones = np.ones((h, w), np.float32)
-        for img, pos in self._avg:
+        for img, pos, _colour in self._avg:
             d = newest - pos
             M = np.float32([[1, 0, d[0]], [0, 1, d[1]]])
             acc += cv2.warpAffine(img.astype(np.float32), M, (w, h), flags=cv2.INTER_LINEAR)
@@ -766,8 +826,9 @@ class LiveEngine:
                               colour=bgrs if frames and all(b is not None for b in bgrs) else None,
                               corrector=self._corrector_for(shape) if frames else None,
                               linearize=self.linearize, wb_gains=self.wb_gains, exposure=self.exposure,
-                              objective=self.objective, color_mode=self.color_mode,
-                              lateral_ca=self.lateral_ca_for(shape) if frames and self.color_mode else None,
+                              objective=self.objective, color_mode=self.color_mode or self.colour_view,
+                              lateral_ca=(self.lateral_ca_for(shape)
+                                          if frames and (self.color_mode or self.colour_view) else None),
                               response=self.response_for(shape) if frames and self.linearize else None)
 
     def snapshot(self) -> Snapshot:
@@ -1034,6 +1095,9 @@ class LiveEngine:
             if ca is not None:  # the colour preview (and so the colour mosaic) without fringes, at preview size
                 small = ca.rescaled(pw, ph).apply(small) if pw < w else ca.apply(small)
             prev_rgb = bgr_to_rgb_u8(small)
+        colour = None
+        if self.colour_view:
+            colour = ColourFrame(bgr, (pw, ph), self.lateral_ca_for((h, w)) if bgr.ndim == 3 else None)
 
         while self._pending_patches:
             op = self._pending_patches.pop(0)
@@ -1176,7 +1240,8 @@ class LiveEngine:
         if state == State.DWELL:
             self._dwell.append(full_u8)
             self._dwell_jpeg.append(jpeg)
-            self._dwell_bgr.append(bgr if self.color_mode and jpeg is None else None)
+            keep_colour = (self.color_mode or self.colour_view) and jpeg is None and bgr.ndim == 3
+            self._dwell_bgr.append(bgr if keep_colour else None)
             # display only: the averaged frames are aligned on the newest one, so hand tremor does not blur the average.
             # Each frame is registered to the previous one (ECC at ~320 px: 0.007 px median error on a trembling test
             # texture, against 0.22 px for the motion detector's phase correlation, which blurred the average);
@@ -1189,7 +1254,7 @@ class LiveEngine:
                 else:
                     self._avg.clear()
                     self._avg_pos = np.zeros(2)
-            self._avg.append((prev, self._avg_pos.copy()))
+            self._avg.append((prev, self._avg_pos.copy(), colour))
             display = self._aligned_average() if len(self._avg) > 1 else prev
         else:
             self._dwell.clear()
@@ -1198,8 +1263,11 @@ class LiveEngine:
             self._avg.clear()
             self._avg_pos = np.zeros(2)
             display = prev
+        view = None
+        if colour is not None:
+            view = ColourView([(c, at) for _p, at, c in self._avg if c is not None] or [(colour, np.zeros(2))])
         self._snap = Snapshot(
-            preview=display.astype(np.float32), preview_rgb=prev_rgb, state=state, fps_in=fps_in, fps_proc=fps_proc,
+            preview=display.astype(np.float32), preview_rgb=prev_rgb, colour=view, state=state, fps_in=fps_in, fps_proc=fps_proc,
             shift_px=feat.shift_px,
             response=feat.response, z_score=feat.z_score, brenner_hist=list(self._bhist), saturation=sat,
             sweep_frames=len(self._buf), coverage=self._cov, in_focus=in_focus, frame_shape=(h, w),

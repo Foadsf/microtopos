@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from microtopos.gui.widgets import STRETCH_MIN_SPAN, frame_percentile, stretch_levels
+from microtopos.display import STRETCH_MIN_SPAN, frame_percentile, stretch_levels
 
 
 def _dim_frame(seed=0, base=1.0, amp=3.0, shape=(540, 960)):

@@ -12,7 +12,10 @@ No camera in the list::
 * Unplug and replug it, then restart MicroTopos.
 
 The image is black or very dark::
-Check the lamp first. Then raise the exposure or click *Set once* in step 1. *Device reports* shows the exposure the camera actually accepted.
+Check the lamp first. Then raise the exposure or click *Set once* in step 1. *Device reports* shows the exposure the camera actually accepted. The live *Picture* is brightened for display, so a dim image can look fine: the line under the image then still says *very dark image*, and heights from it are noisy.
+
+The colours look wrong::
+The live *Picture* balances its colours automatically, assuming that the view is grey on average. On a coloured specimen that is wrong: show something grey or white, press *White balance: automatic* in *Preview options*, and go back to the specimen. *View* › *Raw camera image* shows the colours as the camera sends them.
 
 The image is frozen, or the coach line says the camera stopped sending frames::
 The USB connection stalled. MicroTopos tries to reconnect every few seconds and re-applies your exposure when it does. If it does not recover, replug the cable; avoid unpowered USB hubs.

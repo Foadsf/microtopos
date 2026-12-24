@@ -9,14 +9,18 @@ jobs:
   test:
     name: test (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    # a guard against a hung job, not a speed target: the same suite takes 21-40+ min on the hosted macOS and
-    # Windows runners depending on the machine (2026-11-27), so 40 cancelled healthy runs; with the v0.11 GUI tests
-    # macOS took 56 min and Windows was cancelled at 60 after 59.5 min of tests (2026-11-28)
+    # a guard against a hung job, not a speed target: the same suite takes 21-40+ min on the hosted Windows runners
+    # depending on the machine (2026-11-27), so 40 cancelled healthy runs; with the v0.11 GUI tests Windows was
+    # cancelled at 60 after 59.5 min of tests (2026-11-28)
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        # No macOS runner here: GitHub dropped the job three times in a row for lack of a machine (2026-12-24), which
+        # blocks a pull request without saying anything about it. The `macos` job below checks from Linux what Linux
+        # can check; macos-acceptance.yml runs this suite on a real Mac when asked, and release.yml still builds and
+        # self-tests the macOS programs on one.
+        os: [ubuntu-24.04, windows-latest]
         python: ["3.12"]
         include:
           - {os: ubuntu-24.04, python: "3.13"}  # Python 3.11 aborts in the Qt bindings (refcount bug), so 3.12 is the minimum
@@ -34,6 +38,30 @@ jobs:
         run: uv run --python ${{ matrix.python }} --group dev ruff check microtopos tests tools
       - name: Tests (ground-truth self-tests + offscreen GUI tests + generalisation subset; -rs lists every skip)
         run: uv run --python ${{ matrix.python }} --group dev pytest -q -rs
+
+  macos:
+    # The locked dependencies must have ready-made macOS 14 packages for both processors and both Python versions
+    # (README: "macOS 14+"). Nothing is run: a Linux machine cannot execute macOS code. MicroTopos's own macOS
+    # branches are exercised on every platform by tests/test_macos_branches.py.
+    name: macOS packages available (checked on Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3 (no moving major tag is published)
+      - name: Resolve the locked dependencies for macOS
+        run: |
+          uv export --frozen --no-dev --extra serial --no-emit-project --no-hashes -q -o "$RUNNER_TEMP/req.txt"
+          resolve() {  # macOS version, processor, Python version
+            MACOSX_DEPLOYMENT_TARGET=$1 uv pip install --dry-run --only-binary :all: --target "$RUNNER_TEMP/mac" \
+              --python-platform "$2-apple-darwin" --python-version "$3" -r "$RUNNER_TEMP/req.txt"
+          }
+          for cpu in aarch64 x86_64; do for python in 3.12 3.13; do
+            echo "== macOS 14, $cpu, Python $python"
+            resolve 14.0 "$cpu" "$python"
+          done; done
+          echo "== control: macOS 11 must be refused, or this check could not fail"
+          if resolve 11.0 aarch64 3.12; then echo "macOS 11 was accepted"; exit 1; fi
 
   tests-bite:
     # every test a pull request adds or changes must fail on the base branch, or say why it does not (AGENTS.md)

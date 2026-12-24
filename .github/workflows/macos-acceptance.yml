@@ -1,0 +1,28 @@
+name: macOS acceptance
+
+# The full test suite on a real Mac, started by hand (Actions > macOS acceptance > Run workflow, or
+# `gh workflow run macos-acceptance.yml --ref BRANCH`). It is not a pull-request check: hosted Macs are scarce and a
+# job that never gets one blocks the merge without testing anything. Run it before a release and after a change to
+# timing, threads, sockets or the window layout, which Linux and Windows cannot stand in for.
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner image (Apple silicon or Intel)
+        type: choice
+        options: [macos-latest, macos-15-intel]
+        default: macos-latest
+
+jobs:
+  test:
+    name: test (${{ inputs.os }}, Python 3.12)
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90  # macOS took 56 min with the v0.11 GUI tests (2026-11-28)
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MICROTOPOS_STRICT_SKIPS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3 (no moving major tag is published)
+      - name: Tests
+        run: uv run --python 3.12 --group dev pytest -q -rs

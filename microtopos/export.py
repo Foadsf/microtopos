@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import json
@@ -24,20 +25,26 @@ class ExportError(OSError):
     pass
 
 
-def _atomic_bytes(path: Path | str, data: bytes) -> Path:
-    """Write to a temporary file next to the target and rename it into place (no half-written files)."""
+@contextlib.contextmanager
+def _atomic_file(path: Path | str):
+    """A temporary file next to the target, renamed into place when the block succeeds (no half-written files)."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
+        with os.fdopen(fd, "w+b") as f:
+            yield f
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
-    return path
+
+
+def _atomic_bytes(path: Path | str, data: bytes) -> Path:
+    with _atomic_file(path) as f:
+        f.write(data)
+    return Path(path)
 
 
 def _png_bytes(img: np.ndarray) -> bytes:
@@ -356,37 +363,60 @@ SESSION_SCHEMA = 2
 # with their edited height and no reset (the window says why); older programs ignore the extra array.
 SESSION_ARRAYS = ("edf", "edf_rgb", "edf_proc", "height", "height_raw", "height_reconstructed", "sl_surface",
                   "field_curvature_um", "confidence", "support", "mosaic_image", "height_mosaic")
+# The other height maps of the history: optional within schema 2 too. meta["history"] lists every map in the order of the
+# history, null for the selected one (stored as before, so an older program opens that map and ignores the rest).
+MAP_ARRAYS = tuple(k for k in SESSION_ARRAYS if k not in ("mosaic_image", "height_mosaic"))
+MAP_ARRAY_PREFIX = "map{}_"
 MOSAIC_ARRAY_PREFIX = "mosaic_"
 MOSAIC_META_KEY = "mosaic_meta"
 MOSAIC_ARRAYS_KEY = "mosaic_arrays"
 _LIMIT_PX = 400_000_000  # refuse absurd arrays from a damaged or foreign file before touching the UI
 
 
-def save_session(path: Path | str, result: dict | None, settings: dict, extra: dict | None = None) -> None:
+def _fields(result: dict) -> dict:
+    return {k: _jsonable(v) for k, v in result.items() if not isinstance(v, np.ndarray)}
+
+
+def save_session(path: Path | str, result: dict | None, settings: dict, extra: dict | None = None,
+                 history: list[dict] | None = None) -> None:
     """Schema-2 session: the result's original arrays (incl. the processing EDF and filtered surface), all scalars
     and warnings, settings, and optionally a mosaic (keyframes, edges, patches, insets). `result` may be None for
     a mosaic-only session; a Mosaic instance is passed via result["mosaic"] (or extra["mosaic"]). A mosaic that
     another thread is still tracking is passed as the (meta, arrays) snapshot taken under its lock
-    (LiveEngine.mosaic_state()): a Mosaic instance is serialized here, on the calling thread."""
+    (LiveEngine.mosaic_state()): a Mosaic instance is serialized here, on the calling thread. history: the height maps
+    of the window, `result` among them; the others are stored uncompressed, so that saving takes hardly longer (a map
+    of 27 MB: 0.04 s instead of 2.6 s, and 21 MB compressed)."""
+    import zipfile
+
     from .mosaic import Mosaic
 
+    others = {i: h for i, h in enumerate(history or []) if h is not result}
+    if history and len(others) != len(history) - 1:
+        raise ExportError("the selected height map must be in the history once")
     result = dict(result or {})
     result.update(extra or {})
     mosaic = result.pop("mosaic", None)
     if mosaic is not None and not isinstance(mosaic, (Mosaic, tuple)):
         raise ExportError("result['mosaic'] must be a Mosaic instance or its (meta, arrays) state")
     arrays = {k: result[k] for k in SESSION_ARRAYS if isinstance(result.get(k), np.ndarray)}
-    meta = {k: _jsonable(v) for k, v in result.items() if not isinstance(v, np.ndarray)}
-    blob = {"schema": SESSION_SCHEMA, "result": meta, "settings": _jsonable(settings),
+    blob = {"schema": SESSION_SCHEMA, "result": _fields(result), "settings": _jsonable(settings),
             "has_result": "height" in arrays}
     if mosaic is not None:
         mmeta, marrays = mosaic if isinstance(mosaic, tuple) else mosaic.to_state_arrays()
         blob[MOSAIC_META_KEY] = mmeta
         blob[MOSAIC_ARRAYS_KEY] = sorted(marrays)
         arrays.update({MOSAIC_ARRAY_PREFIX + k: v for k, v in marrays.items()})
-    buf = io.BytesIO()
-    np.savez_compressed(buf, __meta__=np.array(json.dumps(blob, allow_nan=False)), **arrays)
-    _atomic_bytes(path, buf.getvalue())
+    if others:
+        blob["history"] = [_fields(others[i]) if i in others else None for i in range(len(history))]
+    with _atomic_file(path) as f:
+        np.savez_compressed(f, __meta__=np.array(json.dumps(blob, allow_nan=False)), **arrays)
+        if others:
+            with zipfile.ZipFile(f, "a", zipfile.ZIP_STORED) as z:
+                for i, h in others.items():
+                    for k in MAP_ARRAYS:
+                        if isinstance(h.get(k), np.ndarray):
+                            with z.open(MAP_ARRAY_PREFIX.format(i) + k + ".npy", "w", force_zip64=True) as member:
+                                np.lib.format.write_array(member, h[k], allow_pickle=False)
 
 
 def load_session(path: Path | str) -> tuple[dict, dict]:
@@ -394,7 +424,9 @@ def load_session(path: Path | str) -> tuple[dict, dict]:
 
     result["session_schema"] says which schema the file had; schema-1 files lack the processing EDF and the
     filtered surface, and result["migrated"] lists what the caller has to recompute. When the file contains a
-    saved mosaic, result["mosaic"] holds the reconstructed Mosaic (tracking can continue from it).
+    saved mosaic, result["mosaic"] holds the reconstructed Mosaic (tracking can continue from it). When it contains
+    more than one height map, result["history"] lists them in order, validated like the result, with None in the place
+    of the result itself.
     """
     from .mosaic import Mosaic
 
@@ -402,14 +434,21 @@ def load_session(path: Path | str) -> tuple[dict, dict]:
         if "__meta__" not in z.files:
             raise ValueError("not a MicroTopos session")
         meta = json.loads(str(z["__meta__"]))
-        result = dict(meta.get("result", {}))
+
+        def with_arrays(fields: dict, names: tuple, prefix: str = "") -> dict:
+            out = dict(fields)
+            for k in names:
+                if prefix + k in z.files:
+                    a = z[prefix + k]
+                    if a.size > _LIMIT_PX:
+                        raise ValueError(f"array {prefix + k} is too large ({a.shape})")
+                    out[k] = a
+            return out
+
+        result = with_arrays(meta.get("result", {}), SESSION_ARRAYS)
+        history = [None if h is None else with_arrays(h, MAP_ARRAYS, MAP_ARRAY_PREFIX.format(i))
+                   for i, h in enumerate(meta.get("history", []))]
         marrays = {}
-        for k in SESSION_ARRAYS:
-            if k in z.files:
-                a = z[k]
-                if a.size > _LIMIT_PX:
-                    raise ValueError(f"array {k} is too large ({a.shape})")
-                result[k] = a
         if MOSAIC_META_KEY in meta:
             for name in meta.get(MOSAIC_ARRAYS_KEY, []):
                 key = MOSAIC_ARRAY_PREFIX + name
@@ -421,12 +460,26 @@ def load_session(path: Path | str) -> tuple[dict, dict]:
     schema = int(meta.get("schema", 1))
     if schema > SESSION_SCHEMA:
         raise ValueError(f"session schema {schema} is newer than this program supports ({SESSION_SCHEMA})")
-    result["session_schema"] = schema
-    result["migrated"] = [k for k in ("edf_proc", "sl_surface") if "height" in result and k not in result]
+    _validate_map(result, schema)
+    if history:
+        if sum(h is None for h in history) != 1 or any("height" not in (h or result) for h in history):
+            raise ValueError("the list of height maps is damaged")
+        for h in filter(None, history):
+            _validate_map(h, schema)
+        result["history"] = history
     if MOSAIC_META_KEY in meta:
         mosaic = Mosaic()
         mosaic.load_state_arrays(meta[MOSAIC_META_KEY], marrays)
         result["mosaic"] = mosaic
+    return result, meta.get("settings", {})
+
+
+def _validate_map(result: dict, schema: int) -> None:
+    """Check one height map of a session file (or a result without one) and note what its schema did not store."""
+    from . import units
+
+    result["session_schema"] = schema
+    result["migrated"] = [k for k in ("edf_proc", "sl_surface") if "height" in result and k not in result]
     if "height" in result:
         h = result["height"]
         if h.ndim != 2:
@@ -442,9 +495,7 @@ def load_session(path: Path | str) -> tuple[dict, dict]:
             raise ValueError("missing or invalid pixel size")
         if "z_unit" not in result:
             raise ValueError("missing height unit")
-        from . import units
         result["z_unit"] = units.canon(result["z_unit"])
-    return result, meta.get("settings", {})
 
 
 def export_height(path: Path | str, fmt: str, height: np.ndarray, um_per_px: float, z_unit: str,

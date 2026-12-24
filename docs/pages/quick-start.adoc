@@ -50,7 +50,7 @@ The height map you just made is pinned to the place where it was measured. Use t
 
 == 4. Save your work
 
-* menu:File[Save session] (kbd:[Ctrl+S]) saves a session: the height map, all-in-focus image, mosaic and report. *Open session* (kbd:[Ctrl+O]) restores it.
+* menu:File[Save session] (kbd:[Ctrl+S]) saves a session: the height maps of the history with their all-in-focus images and reports, and the mosaic. *Open session* (kbd:[Ctrl+O]) restores it.
 * Under menu:File[Export], *.gsf* opens in https://gwyddion.net[Gwyddion]; *TIFF* is a 32-bit float height image; *STL* is a 3D mesh for printing or CAD; *Report bundle* (kbd:[Ctrl+E]) writes JSON, CSV and PNG files.
 
 == Next

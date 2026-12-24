@@ -4228,11 +4228,14 @@ class MainWindow(QMainWindow):
             if lparts:
                 extra.update(height_mosaic=lparts[0][1], height_mosaic_origin=list(lparts[0][2]),
                              height_mosaic_key=lparts[0][0])
+        maps = self.history if any(h is self.result for h in self.history) else []
         try:
             export.save_session(p, self.result, {"objective": self.obj.name, "objective_spec": self.obj.to_dict(),
                                                  "measure": self.cmb_measure.currentText(),
-                                                 "software": f"MicroTopos {__version__}"}, extra)
-            self.notify(f"Saved {p}" + ("" if self.result is not None else " (mosaic only)"), "success")
+                                                 "software": f"MicroTopos {__version__}"}, extra,
+                                history=maps)
+            self.notify(f"Saved {p}" + (" (mosaic only)" if self.result is None else
+                                        f" with all {len(maps)} height maps" if len(maps) > 1 else ""), "success")
         except OSError as e:
             self.notify(f"Session not saved: {e}", "danger")
 
@@ -4245,20 +4248,9 @@ class MainWindow(QMainWindow):
             r, _s = export.load_session(p)  # validated before anything in the window changes
             mosaic = r.pop("mosaic", None)  # the saved pose graph; applied to the live engine only at the end
             has = "height" in r
-            if has:  # pin the optics it was made with; an unknown objective fails here with a clear message
-                r["objective_spec"] = resolve_result(r).to_dict()
-            if has and r["migrated"]:  # schema 1: recompute what it did not store, and say so
-                if "edf_proc" not in r:
-                    r["edf_proc"] = cv2.resize(r["edf"], (r["height"].shape[1], r["height"].shape[0]),
-                                               interpolation=cv2.INTER_AREA)
-                m = metrology.analyze(r["height"], r["edf_proc"], r["um_per_px"], r["z_unit"],
-                                      resolve_result(r).lateral_cutoff_um, r.get("form_order", 1),
-                                      r.get("lambda_s_um"), r.get("lambda_c_um", 0.0))
-                kept = [w for w in r.get("warnings", []) if not metrology.is_metrology_warning(w)]
-                r["warnings"] = kept + m.pop("warnings") + [
-                    ("Opened from an older session file: the processing image and the filtered surface were "
-                     "recomputed from the stored heights (the original processing image was not stored).")]
-                r.update({k: v for k, v in m.items() if k not in r or k in metrology.PARAMETER_KEYS})
+            maps = [r if h is None else h for h in r.pop("history", [None])] if has else []
+            for h in maps:
+                self._prepare_opened(h, Path(p).name)
             if isinstance(r.get("mosaic_image"), np.ndarray):
                 parts = []
                 if isinstance(r.get("height_mosaic"), np.ndarray):
@@ -4273,10 +4265,6 @@ class MainWindow(QMainWindow):
                 loaded_mosaic = ((r["mosaic_image"], tuple(r["mosaic_origin"]), 1), parts, um_loaded)
             else:
                 loaded_mosaic = None
-            if has:
-                r.setdefault("result_id", uuid.uuid4().hex[:12])
-                r["mosaic_generation"] = -1  # never pinned into the live mosaic
-                r["label"] = f"{Path(p).name}: {r.get('label', '')}".strip(": ")
             # everything is validated: apply. The live mosaic is replaced under the engine lock, in one step
             # (load_mosaic_state is all-or-nothing); the saved mosaic is the loader's private copy.
             if mosaic is not None:
@@ -4296,14 +4284,44 @@ class MainWindow(QMainWindow):
                 self.last_mosaic_version = -1
             if has:
                 self._set_result(r)
-                self._remember(r)
+                # the selected map always; the others only into free places, so that no map open here is pushed out
+                free = max(0, self.HISTORY - len(self.history) - 1)
+                others = [h for h in maps if h is not r][:free]
+                opened = [h for h in maps if h is r or any(h is o for o in others)]
+                for h in reversed(opened):
+                    self._remember(h)
                 self._show_result()
                 self.tabs.setCurrentIndex(3)
+                if len(opened) < len(maps):
+                    self.notify(f"Opened {p}: {len(opened)} of its {len(maps)} height maps. The history holds "
+                                f"{self.HISTORY}; to get all of them, open the file in a new window.", "warning")
+                    return
             else:
                 self.tabs.setCurrentIndex(1)
-            self.notify(f"Opened {p}" + ("" if has else " (mosaic only)"), "success")
+            self.notify(f"Opened {p}" + (" (mosaic only)" if not has else
+                                         f": {len(maps)} height maps" if len(maps) > 1 else ""), "success")
         except Exception as e:  # noqa: BLE001 - a damaged file is reported, the window is unchanged
             self.notify(f"Could not open session: {e}", "danger")
+
+    @staticmethod
+    def _prepare_opened(r: dict, file: str) -> None:
+        """Make a height map read from the session `file` usable in this window."""
+        r["objective_spec"] = resolve_result(r).to_dict()  # an unknown objective fails here with a clear message
+        if r["migrated"]:  # schema 1: recompute what it did not store, and say so
+            if "edf_proc" not in r:
+                r["edf_proc"] = cv2.resize(r["edf"], (r["height"].shape[1], r["height"].shape[0]),
+                                           interpolation=cv2.INTER_AREA)
+            m = metrology.analyze(r["height"], r["edf_proc"], r["um_per_px"], r["z_unit"],
+                                  resolve_result(r).lateral_cutoff_um, r.get("form_order", 1),
+                                  r.get("lambda_s_um"), r.get("lambda_c_um", 0.0))
+            kept = [w for w in r.get("warnings", []) if not metrology.is_metrology_warning(w)]
+            r["warnings"] = kept + m.pop("warnings") + [
+                ("Opened from an older session file: the processing image and the filtered surface were "
+                 "recomputed from the stored heights (the original processing image was not stored).")]
+            r.update({k: v for k, v in m.items() if k not in r or k in metrology.PARAMETER_KEYS})
+        r.setdefault("result_id", uuid.uuid4().hex[:12])
+        r["mosaic_generation"] = -1  # never pinned into the live mosaic
+        r["label"] = f"{file}: {str(r.get('label', '')).removeprefix(f'{file}: ')}".strip(": ")
 
     # ================================================================== Slice 5: capability wiring
     def _load_white_balance(self):

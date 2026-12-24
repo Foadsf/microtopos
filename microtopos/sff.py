@@ -567,6 +567,102 @@ def refine_depth(z: np.ndarray, conf: np.ndarray, guide: np.ndarray, radius: int
     return out.astype(np.float32), ran
 
 
+class FinePeak:
+    """The focus peak fitted a second time, at another (finer) resolution than the depth map it starts from, without
+    keeping a focus volume: the sums of the least-squares fit are collected frame by frame.
+
+    centre: the z each pixel's window is centred on (finite everywhere). half_window: z units; the frames within it of
+    the centre take part, which near an end of the sweep leaves a one-sided window, as in fit_depth. The model is
+    fit_depth's: a parabola in log focus."""
+
+    def __init__(self, centre: np.ndarray, half_window: float):
+        if not half_window > 0:
+            raise ValueError("the fine fit needs a positive half window")
+        self.centre, self.half_window = centre.astype(np.float32), float(half_window)
+        self._m = np.zeros((5, *centre.shape), np.float32)  # sums of u^0..u^4, u = (z - centre) / half_window
+        self._t = np.zeros((3, *centre.shape), np.float32)  # sums of y, y u, y u^2
+        self._yy = np.zeros(centre.shape, np.float32)
+        # the first log focus inside each pixel's own window, subtracted: float32 sums of large values lose the peak
+        self._y0 = np.zeros(centre.shape, np.float32)
+
+    def add(self, fm: np.ndarray, z: float) -> None:
+        """One frame's focus map (the shape of `centre`) taken at focus position z."""
+        with ThreadPoolExecutor(_FIT_THREADS) as pool:  # pixels are independent, and numpy releases the GIL
+            list(pool.map(lambda y: self._add_rows(y, fm, z), range(0, len(self.centre), _FIT_ROWS)))
+
+    def _add_rows(self, y0: int, fm: np.ndarray, z: float) -> None:
+        rows = slice(y0, y0 + _FIT_ROWS)
+        u = (np.float32(z) - self.centre[rows]) / np.float32(self.half_window)
+        w = (np.abs(u) <= 1.0).astype(np.float32)
+        if not w.any():
+            return
+        y = _log_focus(fm[rows])
+        self._y0[rows] = np.where((self._m[0, rows] == 0) & (w > 0), y, self._y0[rows])
+        y = (y - self._y0[rows]) * w
+        self._yy[rows] += y * y
+        for j in range(5):
+            self._m[j, rows] += w
+            if j < 3:
+                self._t[j, rows] += y
+                y *= u
+            w *= u
+
+    def result(self) -> tuple[np.ndarray, np.ndarray]:
+        """(offset of the peak from the centre, its standard error), z units; NaN where fewer than 5 frames took part,
+        the curve has no maximum, or the maximum lies outside the window."""
+        with ThreadPoolExecutor(_FIT_THREADS) as pool:
+            parts = list(pool.map(self._solve_rows, range(0, len(self.centre), _FIT_ROWS)))
+        offset, noise = (np.concatenate(maps) for maps in zip(*parts, strict=True))
+        return offset, noise
+
+    def _solve_rows(self, y0: int) -> tuple[np.ndarray, np.ndarray]:
+        rows = slice(y0, y0 + _FIT_ROWS)
+        m, t = self._m[:, rows].astype(np.float64), self._t[:, rows].astype(np.float64)
+        # inverse of the symmetric normal matrix [[m4, m3, m2], [m3, m2, m1], [m2, m1, m0]] for (a, b, c)
+        i11, i12, i13 = m[2] * m[0] - m[1] ** 2, m[2] * m[1] - m[3] * m[0], m[3] * m[1] - m[2] ** 2
+        i22, i23, i33 = m[4] * m[0] - m[2] ** 2, m[3] * m[2] - m[4] * m[1], m[4] * m[2] - m[3] ** 2
+        det = m[4] * i11 + m[3] * i12 + m[2] * i13
+        with np.errstate(divide="ignore", invalid="ignore"):
+            a = (i11 * t[2] + i12 * t[1] + i13 * t[0]) / det
+            b = (i12 * t[2] + i22 * t[1] + i23 * t[0]) / det
+            c = (i13 * t[2] + i23 * t[1] + i33 * t[0]) / det
+            u = -b / (2.0 * a)
+            var = np.maximum(self._yy[rows] - a * t[2] - b * t[1] - c * t[0], 0.0) / np.maximum(m[0] - 3.0, 1.0)
+            se = np.sqrt(var * (i22 + 4.0 * u * i12 + 4.0 * u * u * i11) / det) / (2.0 * np.abs(a))
+            ok = (m[0] >= 5) & (det > 1e-9) & (a < 0) & (np.abs(u) <= 1.0) & np.isfinite(se)
+        h = self.half_window
+        return (np.where(ok, u * h, np.nan).astype(np.float32), np.where(ok, se * h, np.nan).astype(np.float32))
+
+
+def add_fine_detail(height: np.ndarray, offset: np.ndarray, noise: np.ndarray, radius: int) -> tuple[np.ndarray, float]:
+    """`height` plus the part of a finer fit's `offset` from it that is not explained by the fit's own noise.
+
+    offset, noise: FinePeak.result() for a centre interpolated from `height`, on a grid at least as fine. Around each
+    pixel the mean square of the offset is compared with the variance its noise accounts for; the rest is relief that
+    the coarser fit had averaged away, and its share of the total is the share of the offset that is added (the local
+    Wiener weight, the counterpart of refine_depth's). Where noise explains it all, `height` stays as it was.
+    Returns (height, mean share over the valid pixels)."""
+    ok = np.isfinite(offset)
+    size = height.shape[::-1]
+
+    def to_grid(a: np.ndarray) -> np.ndarray:
+        return cv2.resize(np.where(ok, a, 0.0).astype(np.float32), size, interpolation=cv2.INTER_AREA)
+
+    n = np.maximum(cv2.resize(ok.astype(np.float32), size, interpolation=cv2.INTER_AREA), 1e-6)
+    d, var = to_grid(offset) / n, to_grid(np.square(noise)) / n
+    known = np.isfinite(height) & (n > 0.5)
+    side = REFINE_STATS_WINDOWS * (2 * radius + 1)
+
+    def around(a: np.ndarray) -> np.ndarray:
+        return cv2.boxFilter(np.where(known, a, 0.0).astype(np.float32), cv2.CV_32F, (side, side), normalize=False,
+                             borderType=cv2.BORDER_REFLECT)
+
+    total = around(d * d)
+    share = np.where(known, np.clip(1.0 - around(var) / np.maximum(total, 1e-20), 0.0, 1.0), 0.0)
+    out = np.where(known, height + share * d, height).astype(np.float32)
+    return out, float(share[known].mean()) if known.any() else 0.0
+
+
 # ---------------------------------------------------------------------------------------------- fusion
 
 

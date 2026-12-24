@@ -3829,6 +3829,8 @@ class MainWindow(QMainWindow):
                  f"unobservable {r.get('registration_unobservable', 0)}" if r.get("ecc_mean") is not None else "—"),
                 ("Observed in every frame", f"{r['support_fraction']:.1%}" if r.get("support_fraction") is not None
                  else "—"),
+                ("Capture-resolution detail", f"{r['fine_detail_share']:.0%} used (the rest is within its noise)"
+                 if r.get("fine_detail_share") is not None else "—"),
                 ("DOF ruler (experimental)", f"{r['dof_ruler_um_per_frame']:.4f} µm/frame"
                  if r.get("dof_ruler_um_per_frame") else "—"),
                 ("Session file", f"schema {r['session_schema']}" if r.get("session_schema") else "—"),

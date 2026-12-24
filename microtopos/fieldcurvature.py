@@ -185,6 +185,9 @@ def measure(result: dict, dof_um: float, date: str = "") -> FieldCurvature:
     Uses the heights from before the height tools, and with any field-curvature correction added back. Raises
     FieldCurvatureError, saying what to do, when the map cannot serve: heights not in µm or of unknown direction,
     corners without data, or a surface that is not flat and smooth."""
+    if result.get("z_mode") == "imported":
+        raise FieldCurvatureError("The height map is of an imported stack, whose camera and optics are not known. Sweep "
+                                  "the flat surface here.")
     if not units.is_um(result.get("z_unit")):
         raise FieldCurvatureError("The height map is in focus frames. State its Z scale first (a stepped sweep, or "
                                   "Set Z…).")

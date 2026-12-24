@@ -857,6 +857,8 @@ def test_gui_flags_a_camera_mode_the_calibration_does_not_cover(window, qapp, mo
     del w.engine.snapshot
 
 
+@pytest.mark.characterization("the move of the reference was already right; the graph is now cut down to the chain, "
+                              "because views sharing a small part are linked too and would hold against the false edge")
 def test_relaxation_moves_the_reacquisition_reference_with_the_graph():
     """A loop edge that disagrees by 12 px makes the relaxation shift the current chain, and the camera with it, by
     about 9.6 px. The position stored with the last good frame is where a lost track is re-acquired, so it has to
@@ -870,6 +872,7 @@ def test_relaxation_moves_the_reacquisition_reference_with_the_graph():
         m.track(big[100:340, x:x + 320].astype(np.uint8))
     assert len(m.keyframes) == 5
     assert m.last_good[2] == pytest.approx((m.x, m.y))
+    m.edges = [e for e in m.edges if e[1] == e[0] + 1]
     k0, kj = m.keyframes[0], m.keyframes[-1]
     m.edges.append((0, len(m.keyframes) - 1, kj.x - k0.x + 12.0, kj.y - k0.y, 1.0))
     before = (m.x, m.y)

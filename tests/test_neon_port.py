@@ -55,6 +55,7 @@ def test_relax_moves_the_recovery_reference_with_the_graph():
     assert m.last_good[2] == pytest.approx((m.x, m.y))
     j = len(m.keyframes) - 1
     k0, kj = m.keyframes[0], m.keyframes[j]
+    m.edges = [e for e in m.edges if e[1] == e[0] + 1]  # the chain alone: links between views further apart resist
     m.edges.append((0, j, kj.x - k0.x + 12.0, kj.y - k0.y, 1.0))
     before = (m.x, m.y)
     m._relax()

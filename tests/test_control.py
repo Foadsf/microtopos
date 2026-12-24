@@ -123,6 +123,22 @@ def test_export_refuses_an_existing_mask_or_sidecar(window, qapp, tmp_path):
     assert not p.exists() and (tmp_path / "h.json").read_text(encoding="utf-8") == "keep me"
 
 
+def test_export_tiff_over_the_socket_writes_the_height_map(window, qapp, tmp_path):
+    """`microtopos-ctl export tiff` (the name the socket offers) writes the selected map as 32-bit float, values and
+    invalid pixels (NaN) as they are."""
+    import numpy as np
+    import tifffile
+
+    h = np.arange(12, dtype=np.float32).reshape(3, 4) * 1.5 - 4.0
+    h[1, 2] = np.nan
+    window.result = {"label": "#1", "sl_surface": h, "um_per_px": 0.5, "z_unit": "um",
+                     "objective": "10x / 0.25", "z_status": "NOMINAL"}
+    p = tmp_path / "h.tif"
+    r = _ask(qapp, {"cmd": "export", "fmt": "tiff", "path": str(p)})
+    assert r["ok"], r
+    np.testing.assert_array_equal(tifffile.imread(p), h)
+
+
 def test_stepped_settings_over_the_socket(window, qapp):
     """Stepped sweeps, divisions and a typed knob scale are set and read back; a typed scale is an ESTIMATE."""
     r = _ask(qapp, {"cmd": "stepped", "on": True, "divisions": 3, "knob_um": 9.5})
@@ -131,8 +147,39 @@ def test_stepped_settings_over_the_socket(window, qapp):
     assert res["stepped"] and res["divisions"] == 3 and res["knob_um_per_div"] == 9.5
     assert res["knob_status"] == "ESTIMATED" and window.chk_stepped.isChecked()
     assert "Step 28.5 µm" in res["knob_label"]
+    r = _ask(qapp, {"cmd": "stepped", "travel_mm": 0.305})
+    assert r["ok"] and r["result"]["dial_travel_mm"] == pytest.approx(0.305)
+    assert window.sp_travel.value() == pytest.approx(0.305)
+    assert not _ask(qapp, {"cmd": "stepped", "travel_mm": -1})["ok"]
     assert not _ask(qapp, {"cmd": "stepped", "divisions": 0})["ok"]
     assert not _ask(qapp, {"cmd": "calibrate-knob", "reference_um": 100})["ok"]  # no stepped result selected
+
+
+def test_frames_per_stop_is_set_in_the_gui_and_by_microtopos_ctl(window, qapp, capsys):
+    """'Frames per stop' (Z scale section) and `microtopos-ctl stepped --frames-per-stop N` set how many frames the
+    engine averages into each stop marked with Enter; out-of-range values are refused and change nothing."""
+    window.sp_stop_frames.setValue(12)
+    assert window.engine.stop_frames == 12
+    code = {}
+
+    def run(argv):
+        try:
+            ctl.main(argv)
+        except SystemExit as e:
+            code["c"] = e.code
+
+    t = threading.Thread(target=run, args=(["stepped", "--frames-per-stop", "5"],))
+    t.start()
+    t0 = time.time()
+    while t.is_alive() and time.time() - t0 < 20:
+        qapp.processEvents()
+        time.sleep(0.005)
+    t.join(1)
+    assert code["c"] == 0, capsys.readouterr().err
+    assert '"frames_per_stop": 5' in capsys.readouterr().out
+    assert window.engine.stop_frames == 5 and window.sp_stop_frames.value() == 5
+    assert not _ask(qapp, {"cmd": "stepped", "frames_per_stop": 0})["ok"]
+    assert window.engine.stop_frames == 5
 
 
 def test_status_reports_the_selected_results_warnings_and_z_scale(window, qapp):

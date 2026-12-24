@@ -4,6 +4,7 @@ all-in-focus fusion and the experimental depth-of-field ruler."""
 from __future__ import annotations
 
 import itertools
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
@@ -225,6 +226,82 @@ def find_plateaus(frames, min_still: int = PLATEAU_MIN_STILL) -> Plateaus:
     return Plateaus(runs, d1 / thr, noise, moves)
 
 
+def turn_times(runs: list[tuple[int, int]], positions) -> tuple[np.ndarray, float]:
+    """Time from the end of each pause of a stepped sweep to the start of the next (from its last frame to the next
+    one's first, so one frame interval when nothing turned between them), and that frame interval (the median
+    spacing of `positions`)."""
+    pos = np.asarray(positions, np.float64)
+    starts = np.array([pos[a] for a, _ in runs])
+    ends = np.array([pos[b - 1] for _, b in runs])
+    frame = float(np.median(np.diff(pos))) if len(pos) > 1 else 0.0
+    return starts[1:] - ends[:-1], frame
+
+
+def without_turn(runs: list[tuple[int, int]], positions) -> np.ndarray:
+    """For each pair of neighbouring pauses, whether no frame was taken between them (a pause that a noise spike or
+    a settling stage split in two): the one case where two pauses are certainly one stop."""
+    turns, frame = turn_times(runs, positions)
+    return turns <= 1.5 * frame
+
+
+def place_unseen_stops(runs: list[tuple[int, int]], positions, n_stops: int) -> np.ndarray:
+    """Stop number (0 .. n_stops - 1) of each pause of a stepped sweep whose total number of stops is known (from a
+    dial indicator's travel).
+
+    The pauses found in the images (sff.find_plateaus) need not be the stops made: where nothing in the view is near
+    focus a turn changes the images too little, so the pauses on either side merge into one long still run or none
+    is found at all; and a noise spike can split one pause in two. The capture times say how many stops each
+    stretch held. With T the typical stop-and-turn cycle (the median time from the start of one pause to the start
+    of the next) and P the typical pause (median length), the time from the start of one pause to the start of the
+    next holds t / T steps (a long pause that merged stops nobody saw, and the turns hidden in it, included). The
+    first and the last pause may last any time: the hand rests there before the first turn and before Finish, or
+    stops nobody saw merged into them, and either way the stops they hold shift every pause alike. So the first
+    pause counts as a typical one ending where it ends (the gap after it is measured from P before its end), and
+    the stops before it number anything between the time before it and the time before its last P, over T; after
+    the last pause, anything between (the time after its start) / T - 1 and (the time after its end + P) / T - 1.
+    The stop numbers are the non-decreasing integers 0 .. n_stops - 1 whose steps match those times best in least
+    squares (dynamic programming over pauses and stop numbers). Two pauses get the same number (one pause split in
+    two) when the second came about half a cycle or less after the first and no turn separates them: that choice
+    also costs ((turn time - one frame) / typical turn)^2, the turn time being from the end of one to the start of
+    the next. A stop placed in the wrong gap between pauses changes the heights
+    across that gap by one step. `positions` is the capture time of each frame in any unit (camera frame numbers).
+    """
+    p = len(runs)
+    if p < 2 or n_stops < 1:
+        return np.arange(p)
+    pos = np.asarray(positions, np.float64)
+    starts = np.array([pos[a] for a, _ in runs])
+    ends = np.array([pos[b - 1] for _, b in runs])  # last frame of each pause
+    cycle = float(np.median(np.diff(starts)))
+    rest = float(np.median(ends - starts))
+    if not cycle > 0:
+        return np.arange(p)
+    first = ends[0] - rest  # where the first pause would start if it were a typical one
+    gaps = np.diff(np.concatenate(([first], starts[1:]))) / cycle
+    turns, frame = turn_times(runs, pos)  # one frame when nothing turned
+    turn = max(float(np.median(turns)) - frame, frame, 1e-9)
+    split = ((turns - frame) / turn) ** 2  # the cost of calling two pauses one stop
+
+    def outside(x, ends_of_range):  # squared distance of x from the range [lo, hi]
+        lo, hi = min(ends_of_range), max(ends_of_range)
+        return np.maximum(np.maximum(lo - x, x - hi), 0.0) ** 2
+
+    s = np.arange(n_stops)
+    cost = outside(s, ((starts[0] - pos[0]) / cycle, (first - pos[0]) / cycle))
+    back = np.zeros((p, n_stops), int)
+    for k, g in enumerate(gaps, start=1):
+        step = s[:, None] - s[None, :]  # [new, previous]
+        total = np.where(step >= 0, cost[None, :] + (g - step) ** 2 + np.where(step == 0, split[k - 1], 0.0), np.inf)
+        back[k] = np.argmin(total, axis=1)
+        cost = total[s, back[k]]
+    cost = cost + outside(n_stops - 1 - s, ((pos[-1] - starts[-1]) / cycle - 1, (pos[-1] - ends[-1] + rest) / cycle - 1))
+    out = np.empty(p, int)
+    out[-1] = int(np.argmin(cost))
+    for k in range(p - 1, 0, -1):
+        out[k - 1] = back[k, out[k]]
+    return out
+
+
 def drop_pauses(tiles: np.ndarray, rel: float = 0.25) -> np.ndarray:
     """Indices to keep when z is unknown: consecutive frames whose tile vectors barely change are a pause."""
     v = np.log(tiles + 1e-6)
@@ -249,80 +326,213 @@ class DepthFit:
     peak_index: np.ndarray
     fwhm_z_median: float  # median focus-curve FWHM in z units (from the Gaussian fit)
     fwhm_z_samples: np.ndarray | None = None  # the per-pixel FWHMs that median is taken over (strip-wise stitching)
+    # Random error (1 sigma, z units) of z_raw that the scatter of the focus samples about the fitted peak implies.
+    # Used to decide how much smoothing a pixel needs (refine_depth), NOT an uncertainty statement: on simulated
+    # sweeps it is 0.66 to 0.86 of the scatter between repeats, and it knows nothing of systematic error.
+    z_noise: np.ndarray | None = None
 
 
 def _gather(fv, idx):
     return np.take_along_axis(fv, idx[None], axis=0)[0]
 
 
-def fit_depth(fv: np.ndarray, z: np.ndarray, conf_threshold: float = 0.25) -> DepthFit:
+# Peak-fit window. The fit uses the focus samples within PEAK_WINDOW_FWHM x (the FWHM of the focus curve) of the peak,
+# in z, so that its width belongs to the optics and not to the frame rate. A fixed number of samples (5, before) spans
+# less and less of the curve as a sweep gets denser: the curvature, and with it the peak, is then fitted to noise.
+# Measured on simulated sweeps (10x and 40x, 2 seeds each, final height RMSE / DOF): 5 samples 0.072-0.108 at 50
+# frames and 0.071-0.117 at 130; this window 0.062-0.092 and 0.056-0.090. 0.65 lies on the flat part of the optimum
+# (0.5 to 0.8); at 1.0 the flanks, which are not Gaussian, start to bias the peak.
+PEAK_WINDOW_FWHM = 0.65
+_WIDTH_MIN_PIXELS = 50  # confident pixels needed to call their median curve typical
+_WIDTH_MAX_CURVES = 5000  # and enough of them for a median: more only cost time
+WIDTH_STRIDE = 4  # the width is measured on every 4th pixel each way
+
+
+def _peak_operators(z: np.ndarray, half_window: float
+                    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Least-squares parabola y = a dz^2 + b dz + c around each sample k, as linear operators on the samples:
+    a = A[k] @ y, b = B[k] @ y and c = C[k] @ y, with dz = z - z[k]. The fit uses the samples within `half_window` of z[k]
+    and always the two neighbours each side. Near an end of the sweep the window is one-sided, not shortened: real
+    sweeps often start almost in focus, and the few samples a symmetric window has there do not show a peak.
+    Also returns which samples each fit uses (n x n, bool) and the largest |dz| among them."""
+    n = len(z)
+    A, B, C = (np.zeros((n, n), np.float32) for _ in range(3))
+    used, reach = np.zeros((n, n), bool), np.zeros(n)
+    for k in range(n):
+        dz = z - z[k]
+        use = (np.abs(dz) <= half_window) | (np.abs(np.arange(n) - k) <= 2)
+        r = max(float(np.abs(dz[use]).max()), 1e-12)
+        u = dz[use] / r
+        P = np.linalg.pinv(np.stack([u * u, u, np.ones_like(u)], axis=1))
+        A[k, use], B[k, use], C[k, use], used[k], reach[k] = P[0] / r**2, P[1] / r, P[2], use, r
+    return A, B, C, used, reach
+
+
+def _fit_peak(lf: np.ndarray, z: np.ndarray, k: np.ndarray, operators: tuple) -> tuple[np.ndarray, np.ndarray]:
+    """(z of the vertex, curvature a) of the parabola fitted around sample k of each pixel's curve; the vertex is
+    held inside the fitted window, and is z[k] where the parabola has no maximum. `operators`: _peak_operators(z, ...)."""
+    A, B, _, _, reach = operators
+    a, b = np.zeros(k.shape, np.float32), np.zeros(k.shape, np.float32)
+    for j in range(len(z)):
+        a += A[:, j][k] * lf[j]
+        b += B[:, j][k] * lf[j]
+    peaked = a < 0
+    lim = reach[k]
+    delta = np.where(peaked, -b / (2.0 * np.where(peaked, a, -1.0)), 0.0)
+    return z[k] + np.clip(delta, -lim, lim), a
+
+
+def _peak_noise(lf: np.ndarray, z: np.ndarray, k: np.ndarray, operators: tuple) -> np.ndarray:
+    """Standard error (z units) of the vertex _fit_peak finds around sample k: the residual scatter of the fitted
+    samples, carried through the least-squares solution at the vertex (d z = -(db + 2 dz da) / 2a)."""
+    A, B, C, used, _ = operators
+    a, b, c = (np.zeros(k.shape, np.float32) for _ in range(3))
+    for j in range(len(z)):
+        a += A[:, j][k] * lf[j]
+        b += B[:, j][k] * lf[j]
+        c += C[:, j][k] * lf[j]
+    rss = np.zeros(k.shape, np.float32)
+    for j in range(len(z)):
+        x = (z[j] - z[k]).astype(np.float32)
+        rss += used[:, j][k] * (lf[j] - ((a * x + b) * x + c)) ** 2
+    var = rss / np.maximum(used.sum(axis=1) - 3, 1)[k]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d = -b / (2.0 * a)
+        norm2 = ((B * B).sum(axis=1)[k] + 4.0 * d * (A * B).sum(axis=1)[k] + 4.0 * d * d * (A * A).sum(axis=1)[k])
+        return np.where(a < 0, np.sqrt(var * norm2) / (2.0 * np.abs(a)), np.nan).astype(np.float32)
+
+
+def _curve_confidence(lf: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """0..1 per pixel: the peak's prominence over the curve's floor (log units) combined with its robust SNR."""
+    curves = np.ascontiguousarray(np.moveaxis(lf, 0, -1))  # sorting along contiguous memory is faster
+    floor = np.percentile(curves, 10, axis=-1)
+    prominence = _gather(lf, k) - floor  # natural-log units: 0.7 = peak twice the floor
+    # measurement noise of the curve from its second differences (a smooth focus curve has ~0 there)
+    d2 = np.diff(curves, 2, axis=-1) if len(lf) >= 3 else np.zeros_like(curves)
+    noise = np.median(np.abs(d2), axis=-1) * 1.4826 / np.sqrt(6.0) + 1e-3
+    return np.clip((prominence - 0.2) / 0.8, 0, 1) * np.clip((prominence / noise - 3.0) / 5.0, 0, 1)
+
+
+def _log_focus(fv: np.ndarray) -> np.ndarray:
+    return np.log(np.maximum(fv, 1e-12)).astype(np.float32)
+
+
+def _gaussian_fwhm(a: np.ndarray) -> np.ndarray:
+    return 2.3548 * np.sqrt(-1.0 / (2.0 * a.astype(np.float64)))
+
+
+def _typical_curve(lf: np.ndarray, z: np.ndarray, k: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+    """(offset from the peak in z units, log focus relative to the peak, index of offset 0): the median of the curves
+    (one column of `lf` each) laid over one another at their highest sample k. The median takes the noise out, and
+    curves cut off at different sides by the ends of the sweep complete one another."""
+    n, cols = len(z), np.arange(lf.shape[1])
+    top = lf[k, cols]
+    offsets, dz, curve = [], [], []
+    for m in range(1 - n, n):
+        at = k + m
+        ok = (at >= 0) & (at < n)
+        if ok.sum() < _WIDTH_MIN_PIXELS:
+            continue
+        offsets.append(m)
+        dz.append(np.median(z[at[ok]] - z[k[ok]]))
+        curve.append(np.median(lf[at[ok], cols[ok]] - top[ok]))
+    return np.array(dz), np.array(curve), offsets.index(0)
+
+
+def peak_half_window(fv: np.ndarray, z: np.ndarray) -> float:
+    """Half width (z units) of the window fit_depth fits the focus peak in: PEAK_WINDOW_FWHM x the FWHM of the typical
+    focus curve of `fv` (n x h x w; a subsample of the field, fv[:, ::WIDTH_STRIDE, ::WIDTH_STRIDE], is enough).
+
+    The width is read at half height, on the sides of the peak the sweep covers that far; it does not depend on how the
+    top is sampled. 0.0 (the 5-sample fit) when fewer than _WIDTH_MIN_PIXELS pixels have a confident peak."""
+    z = np.asarray(z, np.float64)
+    lf = _log_focus(fv)
+    k = np.argmax(lf, axis=0)
+    good = (k >= 1) & (k <= len(z) - 2) & (_curve_confidence(lf, k) > 0.5)
+    if good.sum() < _WIDTH_MIN_PIXELS:
+        return 0.0
+    lf, k = lf[:, good], k[good]
+    every = max(1, k.size // _WIDTH_MAX_CURVES)
+    dz, curve, i0 = _typical_curve(lf[:, ::every], z, k[::every])
+    if not 1 <= i0 <= len(dz) - 2:
+        return 0.0
+    curve[i0] = 0.5 * (curve[i0 - 1] + curve[i0 + 1])  # every curve's highest sample is there: noise lifts it
+    half_height = curve[i0] - np.log(2.0)
+    sides = []
+    for step in (-1, 1):
+        x, y = np.abs(dz[i0::step]), curve[i0::step]
+        below = np.flatnonzero(y < half_height)
+        if below.size:
+            j = below[0]
+            sides.append(x[j - 1] + (x[j] - x[j - 1]) * (y[j - 1] - half_height) / (y[j - 1] - y[j]))
+    fwhm = 2.0 * float(np.mean(sides)) if sides else float(np.ptp(z))
+    return PEAK_WINDOW_FWHM * fwhm
+
+
+_FIT_ROWS = 32  # rows fitted at a time: small enough that the intermediate volumes stay in the cache
+_FIT_THREADS = 4
+
+
+def _fit_rows(fv: np.ndarray, z: np.ndarray, operators: tuple) -> tuple[np.ndarray, ...]:
+    """(z of the peak, curvature, confidence, index of the highest sample, noise of z) of each curve of `fv`."""
+    n = len(z)
+    lf = _log_focus(fv)
+    k = np.argmax(lf, axis=0)
+    z_peak, _ = _fit_peak(lf, z, k, operators)
+    sgn = 1.0 if z[-1] >= z[0] else -1.0
+    nearest = np.searchsorted(sgn * 0.5 * (z[1:] + z[:-1]), sgn * z_peak)
+    z_peak, a = _fit_peak(lf, z, nearest, operators)
+    peak_ok = (k >= 1) & (k <= n - 2) & (nearest >= 1) & (nearest <= n - 2) & (a < 0)
+    conf = (_curve_confidence(lf, k) * peak_ok).astype(np.float32)
+    return z_peak.astype(np.float32), a, conf, k, _peak_noise(lf, z, nearest, operators)
+
+
+def fit_depth(fv: np.ndarray, z: np.ndarray, conf_threshold: float = 0.25,
+              half_window: float | None = None) -> DepthFit:
     """Per-pixel peak of the focus curve, fitted as a Gaussian (parabola in log FV) on the actual z values.
 
-    Uses 5 samples around the peak (least squares) when available, otherwise 3. Confidence combines the
-    peak's prominence over the curve's floor (in log units) with its robust SNR, and is zero at the sweep ends.
+    z must be strictly monotonic. The least-squares fit uses the samples within `half_window` (z units) of the
+    peak and at least two each side; None measures it on this volume (peak_half_window). A caller that fits a field
+    in parts must pass the same value for every part. The fit is done twice: around the highest sample, which noise
+    can put beside the peak, then around the sample nearest to the first result. Confidence combines the peak's
+    prominence over the curve's floor (in log units) with its robust SNR, and is zero at the sweep ends.
     """
-    n = fv.shape[0]
     z = np.asarray(z, np.float64)
-    lf = np.log(np.maximum(fv, 1e-12)).astype(np.float32)
-    k = np.argmax(lf, axis=0)
-    interior = (k >= 1) & (k <= n - 2)
-    kc = np.clip(k, 2, n - 3) if n >= 5 else np.clip(k, 1, n - 2)
-    offs = (-2, -1, 0, 1, 2) if n >= 5 else (-1, 0, 1)
-    z0 = z[k]
-    # weighted LS fit y = a dz^2 + b dz + c, weights 0 for samples outside the valid range
-    S = {p: 0.0 for p in range(5)}
-    T = {p: 0.0 for p in range(3)}
-    for o in offs:
-        j = kc + o
-        use = (j >= 0) & (j < n) & (np.abs(j - k) <= 2)
-        jj = np.clip(j, 0, n - 1)
-        x = (z[jj] - z0).astype(np.float32)
-        y = _gather(lf, jj)
-        wgt = use.astype(np.float32)
-        xp = np.ones_like(x)
-        for p in range(5):
-            S[p] = S[p] + wgt * xp
-            if p < 3:
-                T[p] = T[p] + wgt * xp * y
-            xp = xp * x
-    # normal equations [[S4 S3 S2],[S3 S2 S1],[S2 S1 S0]] [a b c] = [T2 T1 T0]
-    m11, m12, m13 = S[4], S[3], S[2]
-    m22, m23, m33 = S[2], S[1], S[0]
-    det = m11 * (m22 * m33 - m23 * m23) - m12 * (m12 * m33 - m23 * m13) + m13 * (m12 * m23 - m22 * m13)
-    det = np.where(np.abs(det) < 1e-20, np.nan, det)
-    a = (T[2] * (m22 * m33 - m23 * m23) - m12 * (T[1] * m33 - m23 * T[0]) + m13 * (T[1] * m23 - m22 * T[0])) / det
-    b = (m11 * (T[1] * m33 - m23 * T[0]) - T[2] * (m12 * m33 - m23 * m13) + m13 * (m12 * T[0] - T[1] * m13)) / det
-    peak_ok = interior & np.isfinite(a) & (a < 0)
-    dz_hi = np.abs(z[np.clip(k + 1, 0, n - 1)] - z0)
-    dz_lo = np.abs(z[np.clip(k - 1, 0, n - 1)] - z0)
-    lim = np.maximum(np.maximum(dz_hi, dz_lo), 1e-9)
-    delta = np.where(peak_ok, -b / (2 * np.where(peak_ok, a, -1.0)), 0.0)
-    delta = np.clip(delta, -lim, lim)
-    z_raw = (z0 + delta).astype(np.float32)
+    if half_window is None:
+        half_window = peak_half_window(fv[:, ::WIDTH_STRIDE, ::WIDTH_STRIDE], z)
+    operators = _peak_operators(z, half_window)
+    h = fv.shape[1]
+    blocks = [slice(y, min(y + _FIT_ROWS, h)) for y in range(0, h, _FIT_ROWS)]
+    with ThreadPoolExecutor(_FIT_THREADS) as pool:  # pixels are independent, and numpy releases the GIL
+        parts = list(pool.map(lambda rows: _fit_rows(fv[:, rows], z, operators), blocks))
+    z_raw, a, conf, k, noise = (np.concatenate(maps) for maps in zip(*parts, strict=True))
 
-    floor = np.percentile(lf, 10, axis=0)
-    peak = _gather(lf, k)
-    prominence = peak - floor  # natural-log units: 0.7 = peak twice the floor
-    # measurement noise of the curve from its second differences (a smooth focus curve has ~0 there)
-    d2 = lf[2:] - 2 * lf[1:-1] + lf[:-2] if n >= 3 else np.zeros_like(lf)
-    noise = np.median(np.abs(d2), axis=0) * 1.4826 / np.sqrt(6.0) + 1e-3
-    snr = prominence / noise
-    conf = np.clip((prominence - 0.2) / 0.8, 0, 1) * np.clip((snr - 3.0) / 5.0, 0, 1)
-    conf = (conf * peak_ok).astype(np.float32)
-
-    sig = np.sqrt(-1.0 / (2 * a[peak_ok & (conf > 0.5)])) if np.any(peak_ok & (conf > 0.5)) else np.array([np.nan])
-    fwhm_samples = (2.3548 * sig).astype(np.float64)
-    fwhm = float(np.nanmedian(fwhm_samples)) if sig.size else float("nan")
+    sure = conf > 0.5
+    fwhm_samples = _gaussian_fwhm(a[sure]) if np.any(sure) else np.array([np.nan])
+    fwhm = float(np.nanmedian(fwhm_samples))
     zm = np.where(conf >= conf_threshold, z_raw, np.nan).astype(np.float32)
-    return DepthFit(zm, z_raw, conf, k.astype(np.int32), fwhm, fwhm_samples)
+    return DepthFit(zm, z_raw, conf, k.astype(np.int32), fwhm, fwhm_samples, noise)
 
 
 # ---------------------------------------------------------------------------------------------- refinement
 
 
-def refine_depth(z: np.ndarray, conf: np.ndarray, guide: np.ndarray, radius: int,
+# Share of the depth noise variance that the guided filter takes out, i.e. that is found in (depth - smoothed depth).
+# Measured on pairs of simulated sweeps of one surface that differ only in their noise (10x and 40x, 2 seeds each,
+# full and 0.3 x contrast, 50 and 110 frames): 0.37 to 0.46, mean 0.41. It is well below 1 because the noise of
+# neighbouring pixels is already correlated over the focus window.
+SMOOTHED_NOISE_SHARE = 0.4
+REFINE_STATS_WINDOWS = 3  # side of the box the noise and the removed detail are compared over, in filter widths
+
+
+def refine_depth(z: np.ndarray, conf: np.ndarray, guide: np.ndarray, radius: int, noise: np.ndarray,
                  *, backend: str = "cpu") -> tuple[np.ndarray, set[str]]:
-    """Edge-aware smoothing guided by the all-in-focus image, with one round of outlier rejection.
+    """Outlier rejection, then edge-aware smoothing (guided by the all-in-focus image) as far as the noise calls for.
+
+    noise: 1-sigma random error of z per pixel (DepthFit.z_noise). The smoothing removes noise but also relief finer
+    than its window, so its full strength is right only where noise is most of what it removes. Around each pixel the
+    variance it removes is compared with the noise variance it is expected to remove, and that share of the smoothing
+    is applied (the local Wiener weight): all of it on a noisy surface, little on a well-textured one.
 
     backend selects "cpu" (reference) or "opencl" for the guided filter (CPU fallback if OpenCL is
     unavailable or fails); see backend.guided_filter_backend. Returns (refined depth, the set of backends the
@@ -343,7 +553,17 @@ def refine_depth(z: np.ndarray, conf: np.ndarray, guide: np.ndarray, radius: int
         zn = np.where(resid > thr, np.nan, zn)
         sm, used = guided_filter_backend(zn, conf, g, radius, eps, backend)
         ran.add(used)
-    out = np.where(np.isfinite(zn), sm, np.nan) * (zr + 1e-9)
+    sd = noise / (zr + 1e-9)
+    known = np.isfinite(zn) & np.isfinite(sm) & np.isfinite(sd)
+    side = REFINE_STATS_WINDOWS * (2 * radius + 1)
+
+    def around(a: np.ndarray) -> np.ndarray:  # sum over the box; both sides of the ratio have the same count
+        return cv2.boxFilter(np.where(known, a, 0.0).astype(np.float32), cv2.CV_32F, (side, side), normalize=False,
+                             borderType=cv2.BORDER_REFLECT)
+
+    removed = around(np.square(zn - sm))
+    share = np.clip(SMOOTHED_NOISE_SHARE * around(np.square(sd)) / np.maximum(removed, 1e-12), 0.0, 1.0)
+    out = (zn + share * (sm - zn)) * (zr + 1e-9)
     return out.astype(np.float32), ran
 
 
@@ -418,8 +638,8 @@ def softmax_weights_inplace(fv: np.ndarray, temperature: float = 0.25) -> np.nda
 def theoretical_fwhm_um(objective, um_per_px: float, measure_fn, texture: np.ndarray) -> float | None:
     """A THEORETICAL ESTIMATE of the FWHM (um of defocus) of the focus measure's response curve for this
     objective and this specimen. It is a model prediction, not a calibration: nothing is measured against a
-    reference, and it carries the model's own error (the DOF ruler built on it was off by -34 % to +13 % on
-    simulated sweeps).
+    reference, and it carries the model's own error (the DOF ruler built on it was off by -40 % to +27 % on
+    13 simulated sweeps).
 
     Method: the (already in-focus-ish) all-in-focus texture is blurred with the objective's defocus model at
     defocus steps of dof/3 over +-4 dof, `measure_fn` is applied to every blurred copy, and each half-maximum

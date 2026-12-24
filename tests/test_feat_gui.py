@@ -1056,3 +1056,19 @@ def test_simulator_calibration_is_rejected(window):
     assert before.z_um_per_frame is None and after.z_um_per_frame is None
     assert before.darks == {} and before.flats == {} and after.darks == {} and after.flats == {}
     assert before.lateral_um_per_px_full == after.lateral_um_per_px_full  # nominal objective value, untouched
+
+
+def test_set_z_travel_of_a_hand_sweep_is_an_estimate(window, qapp, swept):
+    """Set Z… with a knob travel turns a hand sweep's heights into µm on the assumption that the knob turned at an
+    even speed, which nothing measured: the result is ESTIMATED (with that assumption in its source), never
+    CALIBRATED. The heights are scaled to the stated travel."""
+    w = window
+    r = _install(qapp, w, swept, _nodata(_relief(swept["um_per_px"])), form=0)
+    span = abs(r["z_last"] - r["z_first"]) / (r.get("z_um_per_frame_used") or 1.0)
+    h0 = r["height"].copy()
+    w._apply_result_z(r, 180.0, "Up (focal plane toward the objective)", False)
+    _wait_jobs(qapp, w)
+    new = w.result
+    assert new is not r and new["z_status"] == "ESTIMATED" and "even speed assumed" in new["z_source"]
+    factor = (180.0 / max(1.0, span)) / (r.get("z_um_per_frame_used") or 1.0) / (r.get("z_sign") or 1)
+    np.testing.assert_allclose(new["height"], h0 * factor, rtol=1e-5, atol=1e-6, equal_nan=True)

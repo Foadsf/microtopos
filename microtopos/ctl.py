@@ -152,6 +152,10 @@ def main(argv=None):
     p.add_argument("on", nargs="?", type=_onoff)
     p.add_argument("--divisions", type=int)
     p.add_argument("--knob-um", dest="knob_um", type=float, help="µm per division (typed in: ESTIMATED)")
+    p.add_argument("--travel-mm", dest="travel_mm", type=float,
+                   help="the last sweep's dial travel, reading at Finish minus at Start (0 = not given)")
+    p.add_argument("--frames-per-stop", dest="frames_per_stop", type=int,
+                   help="frames averaged at each stop marked with Enter")
     p = sub.add_parser("step-height", help="step height A->B on the selected result; rectangles in µm")
     p.add_argument("a", type=float, nargs=4, metavar=("AX0", "AY0", "AX1", "AY1"))
     p.add_argument("b", type=float, nargs=4, metavar=("BX0", "BY0", "BX1", "BY1"))
@@ -164,6 +168,8 @@ def main(argv=None):
     p = sub.add_parser("exposure")
     p.add_argument("value", nargs="?", type=int)
     p.add_argument("--auto", action="store_true")
+    sub.add_parser("size", help="capture size WxH of the current camera").add_argument("size")
+    sub.add_parser("gain", help="analog gain of a camera that has one (1..15.75)").add_argument("value", type=float)
     sub.add_parser("screenshot").add_argument("path")
     sub.add_parser("raw").add_argument("json", help="a request object, e.g. '{\"cmd\": \"status\"}'")
     a = ap.parse_args(argv)

@@ -16,6 +16,7 @@ Z coordinates
 from __future__ import annotations
 
 import datetime
+import logging
 import math
 import os
 import sys
@@ -28,9 +29,11 @@ import numpy as np
 from . import metrology, sff, units
 from .backend import focus_map_backend
 from .calibration import bgr_to_rgb_u8
-from .focus import focus_map, tile_scores
+from .focus import brightness_reach_px, contrast_normalise, focus_map, tile_scores
 from .optics import Objective
 from .registration import RegistrationCancelled, register_sweep, warp_scale_shift, warp_support, warp_to_reference
+
+_log = logging.getLogger(__name__)
 
 
 class Cancelled(Exception):
@@ -114,17 +117,19 @@ def available_memory_bytes() -> int | None:
 
 
 def estimate_peak_bytes(n: int, ph: int, pw: int) -> int:
-    """Lower-bound peak of the processing stage: processing + aligned + focus volumes and the fit's log volume."""
+    """Estimated peak of the processing stage: processing + aligned + focus volumes, and one more for the fit (it
+    works on blocks of rows and needs less than that in a tall frame)."""
     return int(4 * n * ph * pw * 4 + 12 * ph * pw * 4)
 
 
 def strip_halo_rows(measure: str, window: int, psf_px: float) -> int:
     """Rows of context a strip needs on each side so its focus map equals the full-frame one: the focus window's
     half width plus the measure's own filter reach (DoG: Gaussian kernel radius of the wide blur, ~4 sigma; Sobel and
-    the SML kernel: 1 px; Vollath shifts columns only). The warp needs no halo: each strip is warped straight
+    the SML kernel: 1 px; Vollath shifts columns only), or the reach of the local brightness box of the contrast
+    normalisation when that is wider. The warp needs no halo: each strip is warped straight
     from the full frame (see registration.warp_to_reference rows=)."""
     reach = {"DoG band-pass": math.ceil(4.0 * 2.5 * max(0.8, 0.8 * psf_px)) + 1, "Tenengrad": 1, "SML": 1}.get(measure, 0)
-    return int(reach + window // 2 + 2)
+    return int(max(reach + window // 2, brightness_reach_px(window)) + 2)
 
 
 def estimate_tiled_peak_bytes(n: int, ph: int, pw: int, n_strips: int, halo: int) -> int:
@@ -337,6 +342,12 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     support = cv2.erode(support.astype(np.uint8), np.ones((2 * r + 1, 2 * r + 1), np.uint8),
                         borderType=cv2.BORDER_CONSTANT, borderValue=1).astype(bool)
     ran = set()
+
+    def focus_of(img: np.ndarray) -> np.ndarray:
+        fm, used = focus_map_backend(img, st.measure, window, psf_px, st.backend)
+        ran.add(used)
+        return contrast_normalise(fm, img, window)
+
     edf_proc = np.zeros((ph, pw), np.float32)
 
     if n_strips == 1:
@@ -348,8 +359,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         for k in range(n):
             if k % 16 == 0:
                 check_cancel()
-            fv[k], used = focus_map_backend(aligned[k], st.measure, window, psf_px, st.backend)
-            ran.add(used)
+            fv[k] = focus_of(aligned[k])
         done("focus")
 
         # 4 ---- depth -------------------------------------------------------------------------------------
@@ -373,9 +383,22 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         z_fit = np.empty((ph, pw), np.float32)
         z_raw = np.empty((ph, pw), np.float32)
         conf = np.empty((ph, pw), np.float32)
+        z_noise = np.empty((ph, pw), np.float32)
         peak_idx = np.empty((ph, pw), np.int32)
         wts16 = np.empty((n, ph, pw), np.uint16)
         fwhm_samples = []
+        # the peak-fit window is one number for the whole field (sff.peak_half_window), measured on the same pixels
+        # as in the one-piece path; fitting each strip with its own would leave steps between strips
+        m = sff.WIDTH_STRIDE
+        sparse = np.empty((n, len(range(0, ph, m)), len(range(0, pw, m))), np.float32)
+        full = np.empty((ph, pw), np.float32)
+        for k in range(n):
+            if k % 16 == 0:
+                check_cancel()
+            warp_to_reference(proc_frame(k), warps[k], out=full)
+            sparse[k] = focus_of(full)[::m, ::m]
+        half_window = sff.peak_half_window(sparse, z)
+        del sparse, full
         for rows in np.array_split(np.arange(ph), n_strips):
             y0, y1 = int(rows[0]), int(rows[-1]) + 1
             r0, r1 = max(0, y0 - halo), min(ph, y1 + halo)
@@ -390,20 +413,20 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
                 # last bits of OpenCV's fixed-point coordinates) and only the strip's rows are kept
                 warp_to_reference(proc_frame(k), warps[k], out=full)
                 aligned[k] = full[r0:r1]
-                fv[k], used = focus_map_backend(aligned[k], st.measure, window, psf_px, st.backend)
-                ran.add(used)
-            sfit = sff.fit_depth(fv[:, core], z, st.conf_threshold)
+                fv[k] = focus_of(aligned[k])
+            sfit = sff.fit_depth(fv[:, core], z, st.conf_threshold, half_window)
             w = sff.softmax_weights_inplace(fv[:, core])
             for k in range(n):
                 edf_proc[y0:y1] += w[k] * aligned[k, core]
             wts16[:, y0:y1] = np.clip(np.rint(w * 65535.0), 0, 65535).astype(np.uint16)
             z_fit[y0:y1], z_raw[y0:y1], conf[y0:y1], peak_idx[y0:y1] = (sfit.z, sfit.z_raw, sfit.confidence,
                                                                           sfit.peak_index)
+            z_noise[y0:y1] = sfit.z_noise
             fwhm_samples.append(sfit.fwhm_z_samples)
             del aligned, fv, w, sfit, full
         samples = np.concatenate(fwhm_samples)
         fwhm = float(np.nanmedian(samples)) if samples.size else float("nan")
-        fit = sff.DepthFit(z_fit, z_raw, conf, peak_idx, fwhm, samples)
+        fit = sff.DepthFit(z_fit, z_raw, conf, peak_idx, fwhm, samples, z_noise)
         done("focus")
         step("depth", 0.5, "Fitting depth and confidence...")
 
@@ -413,7 +436,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     fit.z[~support] = np.nan
     fit.confidence[~support] = 0.0
     check_cancel()
-    height, used = sff.refine_depth(fit.z, fit.confidence, edf_proc, radius=max(2, window // 2),
+    height, used = sff.refine_depth(fit.z, fit.confidence, edf_proc, max(2, window // 2), fit.z_noise,
                                     backend=st.backend)
     ran |= used  # the guided filter can run on OpenCL even when the focus measure has no OpenCL version
     height[~support] = np.nan
@@ -492,12 +515,16 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
 
 
 STEPPED_MIN_PAUSES = 7  # the depth fit needs this many z positions (reconstruct's own floor)
+# more pauses than this taken as one stop split in two although frames show a turn between the halves: the dial
+# travel does not fit and is not used
+STEPPED_MAX_SPLIT_FRACTION = 0.1
+STEPPED_TRAVEL_TOLERANCE = 0.3  # steps: a dial travel further than this from a whole number of steps is flagged
 
 
 def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
                         z_sign: int | None = None, settings: ZSettings | None = None, progress=None, cancelled=None,
                         color_frames: list[np.ndarray] | None = None, min_still: int = sff.PLATEAU_MIN_STILL,
-                        step_source: str = "") -> dict:
+                        step_source: str = "", travel_um: float | None = None, positions=None) -> dict:
     """A stepped hand sweep: the user turns the fine focus by the same number of scale divisions, lets go, waits, and
     turns again. Each pause (sff.find_plateaus) is one z position, `step_um` apart (the knob's µm per division times
     the divisions per step), so the heights do not depend on how fast or evenly the knob was turned.
@@ -507,6 +534,12 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
     later z by one step, which moves the whole relief but does not change it; a turn that is not the stated size
     changes the scale of everything above it, and nothing in the images can tell. z_sign: +1 the focal plane moved up
     (toward the objective), -1 down, None unknown (the relief may be inverted; the result says so).
+
+    travel_um: the sweep's travel read on a dial indicator (reading at Finish minus at Start), or None. It fixes the
+    number of stops, travel / step + 1; stops that left no pause in the images (nothing in focus, usually between two
+    surfaces at a high magnification) are put back where the sweep spent the time for them (sff.place_unseen_stops),
+    so the pauses on both sides keep their true distance. positions: capture time of each frame (camera frame
+    numbers), for those durations; default the frame index.
     """
     if not (step_um > 0 and math.isfinite(step_um)):
         raise ValueError("the step must be a positive number of µm")
@@ -526,20 +559,100 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
 
     avg = [mean_of(frames, a, b) for a, b in pl.runs]
     avg_c = [mean_of(color_frames, a, b) for a, b in pl.runs] if color_frames is not None else None
-    z = np.arange(len(avg), dtype=np.float64) * step_um * (z_sign or 1)
+    pos = np.arange(len(frames), dtype=np.float64) if positions is None else np.asarray(positions, np.float64)
+    if len(pos) != len(frames):
+        raise ValueError(f"{len(pos)} positions for {len(frames)} frames")
+    stop_warn = []
+    if travel_um is not None:
+        if not (travel_um > 0 and math.isfinite(travel_um)):
+            raise ValueError("the dial travel must be a positive number of µm")
+        n_steps = travel_um / step_um
+        n_stops = round(n_steps) + 1
+        if abs(n_steps - round(n_steps)) > STEPPED_TRAVEL_TOLERANCE:
+            stop_warn.append(f"The dial travel {travel_um:g} µm is {n_steps:.2f} steps of {step_um:g} µm, not a whole "
+                             "number: a stop was not the stated size, or the travel was misread.")
+        stops = sff.place_unseen_stops(pl.runs, pos, n_stops)
+        same = np.diff(stops) == 0
+        shared = int(np.sum(same))
+        doubtful = int(np.sum(same & ~sff.without_turn(pl.runs, pos)))  # split although frames show a turn between
+        unseen = n_stops - len(np.unique(stops))
+        if doubtful > max(1, STEPPED_MAX_SPLIT_FRACTION * len(pl.runs)):
+            stop_warn.append(f"The dial travel {travel_um:g} µm ({n_stops} stops of {step_um:g} µm) does not fit the "
+                             f"{len(pl.runs)} pauses seen: {doubtful} of them, with turning time between them, would "
+                             "have to be one stop split in two. It was not used; heights take one step per pause. "
+                             "Check the dial reading and the step.")
+            stops = np.arange(len(pl.runs))
+            shared = unseen = 0
+        if unseen:
+            stop_warn.append(f"Dial travel {travel_um:g} µm = {n_stops} stops of {step_um:g} µm; {len(pl.runs)} "
+                             f"pauses were seen and {unseen} stops were not (nothing in focus there to show them). "
+                             "Those were put where the sweep spent the time for them; each one put in the wrong gap "
+                             "between two pauses changes the heights across that gap by one step.")
+        if shared:
+            stop_warn.append(f"{shared} pause(s) came sooner after the previous one than a turn takes and were "
+                             f"taken as one stop split in two ({shared - doubtful} with no frame between the halves).")
+    else:
+        stops = np.arange(len(pl.runs))
+    z = stops.astype(np.float64) * step_um * (z_sign or 1)
+    _log.info("stepped sweep: %d pauses at frames %s (positions %s), stops %s, step %g um, travel %s",
+              len(pl.runs), [list(p) for p in pl.runs], [float(pos[a]) for a, _ in pl.runs], stops.tolist(), step_um,
+              travel_um)
     r = reconstruct(avg, z, objective, um_per_px, units.UM, settings=settings, progress=progress,
                     cancelled=cancelled, color_frames=avg_c)
     warn = [f"Stepped sweep: {len(pl.runs)} pauses found in {len(frames)} frames, taken as {step_um:g} µm apart"
-            + (f" ({step_source})" if step_source else "") + ". If you turned the knob a different number of times, "
-            "pauses were missed (far out of focus this only shifts the relief) or a turn was not the stated size."]
+            + (f" ({step_source})" if step_source else "") + ". "
+            + (f"Stops numbered with the dial travel ({travel_um:g} µm)." if travel_um is not None else
+               "If you turned the knob a different number of times, pauses were missed (between two surfaces this "
+               "changes the step between them; give the dial travel) or a turn was not the stated size.")]
+    warn += stop_warn
     if z_sign is None:
         warn.append("Sweep direction unknown: the relief may be inverted. State the direction (Z scale step).")
     used = [pl.runs[i] for i in r["frame_indices"]]
     return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
             "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
-            "stepped_pauses": [list(p) for p in pl.runs], "frames_in": len(frames),
+            "stepped_pauses": [list(p) for p in pl.runs], "stepped_stops": stops.tolist(),
+            "stepped_pause_positions": [float(pos[a]) for a, _ in pl.runs], "z_travel_um": travel_um,
+            "frames_in": len(frames),
             "frame_indices": [a for a, _ in used]}
 
+
+
+def reconstruct_marked_stops(stops: list[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
+                             z_sign: int | None = None, settings: ZSettings | None = None, progress=None,
+                             cancelled=None, color_stops: list[np.ndarray] | None = None, step_source: str = "",
+                             travel_um: float | None = None) -> dict:
+    """A stepped hand sweep whose stops the user marked one by one (Enter at each stop, live.LiveEngine.mark_stop):
+    `stops` holds one image per stop (the average of its frames), in order, `step_um` apart. Nothing is detected
+    or guessed: stop k is at z = k * step_um * sign. The dial travel, when given, is only checked: travel / step
+    should be the number of marked stops less one, else the result says that a stop was marked twice or missed,
+    or a turn was not the stated size. z_sign as in reconstruct_stepped."""
+    if not (step_um > 0 and math.isfinite(step_um)):
+        raise ValueError("the step must be a positive number of µm")
+    if z_sign not in (None, 1, -1):
+        raise ValueError("z_sign must be +1, -1 or None")
+    if len(stops) < STEPPED_MIN_PAUSES:
+        raise ValueError(f"{len(stops)} stop(s) were marked; a stepped capture needs at least {STEPPED_MIN_PAUSES}. "
+                         "At each stop let go of the knob and press Enter, then wait for 'Stop captured'.")
+    warn = [f"Stepped capture: {len(stops)} stops marked by hand, taken as {step_um:g} µm apart"
+            + (f" ({step_source})" if step_source else "") + "."]
+    if travel_um is not None:
+        if not (travel_um > 0 and math.isfinite(travel_um)):
+            raise ValueError("the dial travel must be a positive number of µm")
+        n_steps = travel_um / step_um
+        if abs(n_steps - (len(stops) - 1)) > STEPPED_TRAVEL_TOLERANCE:
+            warn.append(f"{len(stops)} stops were marked ({len(stops) - 1} steps), but the dial travel {travel_um:g} "
+                        f"µm is {n_steps:.2f} steps of {step_um:g} µm: a stop was marked twice or missed, or a turn "
+                        "was not the stated size. Heights take one step per marked stop.")
+    if z_sign is None:
+        warn.append("Sweep direction unknown: the relief may be inverted. State the direction (Z scale step).")
+    z = np.arange(len(stops), dtype=np.float64) * step_um * (z_sign or 1)
+    _log.info("stepped capture: %d marked stops, step %g um, travel %s", len(stops), step_um, travel_um)
+    r = reconstruct([np.asarray(f, np.float32) for f in stops], z, objective, um_per_px, units.UM, settings=settings,
+                    progress=progress, cancelled=cancelled, color_frames=color_stops)
+    return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
+            "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
+            "stepped_marked": len(stops), "stepped_stops": list(range(len(stops))), "z_travel_um": travel_um,
+            "frames_in": len(stops)}
 
 # every array of heights a result can hold, scaled together by rescale_heights; height_reconstructed (the height before
 # the GUI's height tools) is among them, so "Reset height tools" restores it in the new scale

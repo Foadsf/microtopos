@@ -53,6 +53,33 @@ def focus_map(img: np.ndarray, measure: str = "DoG band-pass", window: int = 9, 
     raise ValueError(f"unknown focus measure {measure!r}")
 
 
+# Contrast normalisation of a focus map (contrast_normalise): the local brightness is the mean over a square of
+# BRIGHTNESS_WINDOWS focus windows, and brightness below BRIGHTNESS_FLOOR_DN (on the 0..255 scale) counts as that
+# floor, so that black, dark-subtracted areas do not turn noise into contrast.
+BRIGHTNESS_WINDOWS = 3
+BRIGHTNESS_FLOOR_DN = 2.0
+
+
+def brightness_reach_px(window: int) -> int:
+    """Half width (px) of the local-brightness box contrast_normalise uses for this focus window."""
+    return (BRIGHTNESS_WINDOWS * window) // 2
+
+
+def contrast_normalise(fm: np.ndarray, img: np.ndarray, window: int) -> np.ndarray:
+    """Focus map divided by the square of the local brightness: the focus energy of a band-pass or gradient
+    measure scales with the square of the light falling on the surface, its ratio to the squared local mean does
+    not. Under light that varies across the field and changes during a sweep (a lamp switched on, moved or
+    dimmed; daylight), a pixel's focus curve then follows only the sharpness of the image, and its peak stays at
+    the height of the surface. A light that is the same in every frame only rescales each pixel's curve, which
+    leaves the fitted peak and its confidence (computed on log values) unchanged. Light that adds to the image
+    without passing through the specimen's reflectance (stray light, glare in the optics) is not removed; the
+    dark frame (camera offset) must be subtracted first, as the corrector does."""
+    side = 2 * brightness_reach_px(window) + 1
+    m = cv2.boxFilter(_as_float(img), cv2.CV_32F, (side, side), borderType=cv2.BORDER_REFLECT)
+    np.maximum(m, BRIGHTNESS_FLOOR_DN, out=m)
+    return (fm / (m * m)).astype(np.float32)
+
+
 def brenner(img: np.ndarray) -> float:
     """Mean squared 2-pixel horizontal difference (Brenner), a fast global sharpness score."""
     img = _as_float(img)

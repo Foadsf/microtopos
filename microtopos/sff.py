@@ -4,6 +4,7 @@ all-in-focus fusion and the experimental depth-of-field ruler."""
 from __future__ import annotations
 
 import itertools
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -153,6 +154,24 @@ class Plateaus:
     change: np.ndarray  # focus change of each frame from the one before (change[0] = 0), in units of the threshold
     noise: float  # the still-frame change level the threshold was derived from
     moves: list[int]  # frames between consecutive runs (how long each turn of the knob took)
+
+
+# What a denser sweep must not change is computed on the sweep thinned 2:1 until it has at most this many frames:
+# reversals, the pauses of a live capture, and the chain the frames are registered along. The detectors' limits count
+# frames (smoothing over 3, peaks at least 4 apart, 3 still frames make a pause) and were chosen on sweeps the live
+# engine had thinned to 120-240 frames. On every frame of a longer one they misfire: a real single pass of 749 frames
+# (MikrOkular, 10x, 2026-12-04) got a reversal in its middle (none when thinned 2:1 or 4:1), and a simulated stepped
+# sweep of 763 frames got 44 pauses for its 37 stops (31 to 36 at 4:1). The depth fit and the averages of a stop use
+# every frame.
+COARSE_FRAMES = 240
+
+
+def coarse_stride(n: int) -> int:
+    """Every how many frames of an n-frame sweep that thinned sweep takes (a power of two)."""
+    s = 1
+    while math.ceil(n / s) > COARSE_FRAMES:
+        s *= 2
+    return s
 
 
 # A frame belongs to a pause when its focus change from each of the PLATEAU_LAGS frames before it stays below

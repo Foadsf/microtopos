@@ -15,12 +15,15 @@ Z coordinates
 
 from __future__ import annotations
 
+import collections
 import datetime
 import logging
 import math
 import os
 import sys
 import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
@@ -40,7 +43,7 @@ class Cancelled(Exception):
     pass
 
 
-class _OnDemandFrames:
+class OnDemandFrames:
     """Read-only sequence of n frames produced by `make(k)` when asked (no resident stack)."""
 
     def __init__(self, n: int, make):
@@ -164,6 +167,29 @@ def plan_strips(n: int, ph: int, pw: int, halo: int, avail: int | None, memory_f
                       "available; lower the processing width or sweep with fewer frames.")
 
 
+def in_order(make, keys, workers: int):
+    """make(k) for every k, in order, computed by `workers` threads that stay at most `workers` items ahead (frames
+    decoded from JPEG are large, so only a few exist at a time)."""
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        ahead = collections.deque()
+        for k in keys:
+            ahead.append(ex.submit(make, k))
+            if len(ahead) > workers:
+                yield ahead.popleft().result()
+        while ahead:
+            yield ahead.popleft().result()
+
+
+def moving_frames(tiles: np.ndarray, stride: int) -> np.ndarray:
+    """Indices of the frames that are not in a pause (sff.drop_pauses), decided on every stride-th frame: the frames
+    leading up to one of those share its fate, so a pause takes the same travel out of the sweep at any density."""
+    coarse = tiles[::stride]
+    moving = np.zeros(len(coarse), bool)
+    moving[sff.drop_pauses(coarse)] = True
+    nearest = np.minimum(-(-np.arange(len(tiles)) // stride), len(coarse) - 1)
+    return np.flatnonzero(moving[nearest])
+
+
 def hand_sweep_z(positions: np.ndarray, keep: np.ndarray) -> np.ndarray:
     """Coordinate of each kept frame: source frames travelled since the first one, pauses excluded.
 
@@ -180,12 +206,14 @@ def hand_sweep_z(positions: np.ndarray, keep: np.ndarray) -> np.ndarray:
     return cum[np.asarray(keep)]
 
 
-def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective: Objective, um_per_px: float,
+def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objective: Objective, um_per_px: float,
                 z_unit: str, z_um_per_frame: float | None = None, settings: ZSettings | None = None,
                 progress=None, cancelled=None, sample_pos: np.ndarray | None = None,
                 z_sign: int | None = None,
-                color_frames: list[np.ndarray] | None = None) -> dict:
+                color_frames: Sequence[np.ndarray] | None = None) -> dict:
     """frames: radiometrically corrected luma (uint8 or float32), all the same size; um_per_px is THEIR pixel size.
+    A sequence that is not a list is taken to produce its frames when asked (live.SweepFrames decodes the camera's
+    JPEG), so each is asked for as few times as possible.
 
     z_labels: physical z per frame (simulator ground truth or a motorised drive), or None for a hand sweep.
     z_um_per_frame: µm per source frame for this sweep; used only when z_labels is None.
@@ -217,8 +245,6 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     if len(frames) == 0:
         raise ValueError("empty sweep")
     H, W = frames[0].shape
-    if any(fr.shape != (H, W) for fr in frames):
-        raise ValueError("frames of a sweep must all have the same size")
     if z_labels is not None and len(z_labels) != len(frames):
         raise ValueError(f"{len(z_labels)} z labels for {len(frames)} frames")
     if color_frames is not None and len(color_frames) != len(frames):
@@ -238,9 +264,25 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     step("segment", 0.02, "Analysing sweep direction...")
     small_w = 320
     sw, sh = small_w, round(H * small_w / W)
-    tiles = np.array([tile_scores(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32), grid=6)
-                      for fr in frames])
+
     n_in = len(frames)
+    # Frames that are decoded when asked for are kept at processing size (uint8, as cv2.resize gives it), so that no
+    # later step but the fusion at capture resolution decodes them again.
+    small = None if isinstance(frames, list) or frames[0].dtype != np.uint8 else np.empty((n_in, ph, pw), np.uint8)
+
+    def tiles_of(i: int) -> np.ndarray:
+        fr = frames[i]
+        if fr.shape != (H, W):
+            raise ValueError("frames of a sweep must all have the same size")
+        if small is not None:
+            small[i] = cv2.resize(fr, (pw, ph), interpolation=cv2.INTER_AREA)
+        return tile_scores(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32), grid=6)
+
+    tiles = []
+    for tile in in_order(tiles_of, range(n_in), st.workers):
+        check_cancel()
+        tiles.append(tile)
+    tiles = np.array(tiles)
     reversal_at = None
     if z_labels is not None:
         z_all = np.asarray(z_labels, np.float64)
@@ -251,13 +293,14 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
             reversal_at = int(b if a == 0 else a)
         orientation, scale_used = "known", None
     else:
-        t = sff.find_reversal(tiles)
+        stride = sff.coarse_stride(n_in)
+        t = sff.find_reversal(tiles[::stride])
         if t is not None:
-            reversal_at = t
+            reversal_at = t = t * stride
             idx = np.arange(0, t + 1) if t + 1 >= n_in - t else np.arange(t, n_in)
         else:
             idx = np.arange(n_in)
-        keep = sff.drop_pauses(tiles[idx])
+        keep = moving_frames(tiles[idx], stride)
         pos = (sample_pos if sample_pos is not None else np.arange(n_in, dtype=np.float64))[idx]
         z = hand_sweep_z(pos, keep)
         idx = idx[keep]
@@ -289,11 +332,22 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         raise ValueError(f"Too few usable frames in the sweep ({len(idx)}); sweep more slowly or further.")
     if z[-1] < z[0]:
         idx, z = idx[::-1], z[::-1]
-    n = len(idx)
     window = objective.focus_window_px(um_proc)
     psf_px = objective.psf_sigma_px(um_proc)
     halo = strip_halo_rows(st.measure, window, psf_px)
-    n_strips = plan_strips(n, ph, pw, halo, available_memory_bytes(), st.memory_fraction, st.allow_tiling)
+    n_all = len(idx)
+    while True:  # a dense sweep that does not fit even in strips is thinned; one of COARSE_FRAMES or less is refused
+        n = len(idx)
+        try:
+            n_strips = plan_strips(n, ph, pw, halo, available_memory_bytes(), st.memory_fraction, st.allow_tiling)
+            break
+        except MemoryError:
+            if n <= sff.COARSE_FRAMES:
+                raise
+            idx, z = idx[::2], z[::2]
+    if n < n_all:
+        warnings.append(f"Too little free memory for all {n_all} frames of the sweep: {n}, evenly spread, were used. "
+                        "The heights are noisier than with all of them.")
     done("segment")
 
     # 2 ---- registration at processing resolution -------------------------------------------------------
@@ -301,23 +355,26 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
 
     def proc_frame(k: int) -> np.ndarray:
         r = np.empty((ph, pw), np.float32)
-        r[...] = cv2.resize(frames[idx[k]], (pw, ph), interpolation=cv2.INTER_AREA)
+        i = idx[k]
+        r[...] = small[i] if small is not None else cv2.resize(frames[i], (pw, ph), interpolation=cv2.INTER_AREA)
         return r
 
     if n_strips == 1:
         proc = np.empty((n, ph, pw), np.float32)
         for k in range(n):
             proc[k] = proc_frame(k)
+        small = None
         proc_seq = list(proc)
-    else:  # strip-wise: no resident n x ph x pw stack; frames are resized when a pair or a strip needs them
-        proc_seq = _OnDemandFrames(n, proc_frame)
+    else:  # strip-wise: no resident n x ph x pw float stack; frames are resized when a pair or a strip needs them
+        proc_seq = OnDemandFrames(n, proc_frame)
     reg_factor = 2 if pw >= 480 else 1
     try:
         warps, pairs = register_sweep(proc_seq, factor=reg_factor, workers=st.workers, cancelled=cancelled,
                                       progress=(lambda q: progress(0.08 + 0.3 * q, "Registering frames..."))
                                       if progress else None,
                                       correct_breathing=st.correct_breathing,
-                                      z=None if not st.correct_breathing else [float(v) for v in z], notes=warnings)
+                                      z=None if not st.correct_breathing else [float(v) for v in z], notes=warnings,
+                                      stride=sff.coarse_stride(n))
     except RegistrationCancelled:
         raise Cancelled() from None
     eccs = np.array([p.ecc for p in pairs if p.ok])
@@ -445,10 +502,10 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     # 5 ---- all-in-focus at capture resolution ---------------------------------------------------------
     step("edf", 0.62, "Fusing all-in-focus image...")
     acc = sff.EDFAccumulator((H, W))
-    for j, i in enumerate(idx):
+    for j, full_frame in enumerate(in_order(lambda i: frames[i], idx, st.workers)):
         check_cancel()
         Wf = rescale_warp(warps[j], f)
-        fr = warp_to_reference(frames[i].astype(np.float32), Wf)
+        fr = warp_to_reference(full_frame.astype(np.float32), Wf)
         acc.add(fr, cv2.resize(wts_of(j), (W, H), interpolation=cv2.INTER_LINEAR))
         if progress and j % 8 == 0:
             progress(0.62 + 0.23 * j / n, "Fusing all-in-focus image...")
@@ -458,10 +515,10 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     edf_rgb = None
     if color_frames is not None:
         acc_rgb = sff.EDFAccumulator((H, W, 3))
-        for j, i in enumerate(idx):
+        for j, colour in enumerate(in_order(lambda i: color_frames[i], idx, st.workers)):
             check_cancel()
             # one conversion to 0..255 RGB (uint16 / 257, grey -> 3 channels): calibration.bgr_to_rgb_u8
-            c_fr = bgr_to_rgb_u8(color_frames[i]).astype(np.float32)
+            c_fr = bgr_to_rgb_u8(colour).astype(np.float32)
             Wf = rescale_warp(warps[j], f)
             acc_rgb.add(warp_to_reference(c_fr, Wf),
                         cv2.resize(wts_of(j), (W, H), interpolation=cv2.INTER_LINEAR))
@@ -521,10 +578,11 @@ STEPPED_MAX_SPLIT_FRACTION = 0.1
 STEPPED_TRAVEL_TOLERANCE = 0.3  # steps: a dial travel further than this from a whole number of steps is flagged
 
 
-def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
+def reconstruct_stepped(frames: Sequence[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
                         z_sign: int | None = None, settings: ZSettings | None = None, progress=None, cancelled=None,
-                        color_frames: list[np.ndarray] | None = None, min_still: int = sff.PLATEAU_MIN_STILL,
-                        step_source: str = "", travel_um: float | None = None, positions=None) -> dict:
+                        color_frames: Sequence[np.ndarray] | None = None, min_still: int = sff.PLATEAU_MIN_STILL,
+                        step_source: str = "", travel_um: float | None = None, positions=None,
+                        stride: int = 1) -> dict:
     """A stepped hand sweep: the user turns the fine focus by the same number of scale divisions, lets go, waits, and
     turns again. Each pause (sff.find_plateaus) is one z position, `step_um` apart (the knob's µm per division times
     the divisions per step), so the heights do not depend on how fast or evenly the knob was turned.
@@ -540,6 +598,10 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
     surfaces at a high magnification) are put back where the sweep spent the time for them (sff.place_unseen_stops),
     so the pauses on both sides keep their true distance. positions: capture time of each frame (camera frame
     numbers), for those durations; default the frame index.
+
+    stride: look for the pauses on every stride-th frame only; the averages still take every frame of a pause. More
+    frames per pause split more pauses in two, fewer lose the short ones, so neither is right for every sweep. The app
+    passes live.SweepCapture.pause_stride.
     """
     if not (step_um > 0 and math.isfinite(step_um)):
         raise ValueError("the step must be a positive number of µm")
@@ -547,21 +609,28 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
         raise ValueError("z_sign must be +1, -1 or None")
     if progress:
         progress(0.01, "Finding the pauses of the stepped sweep...")
-    pl = sff.find_plateaus(frames, min_still)
+    pl = sff.find_plateaus(frames[::stride], min_still)
     if len(pl.runs) < STEPPED_MIN_PAUSES:
         raise ValueError(f"Found {len(pl.runs)} pauses in {len(frames)} frames; a stepped sweep needs at least "
                          f"{STEPPED_MIN_PAUSES}. Turn the knob by the step, let go for about a second "
-                         f"(at least {min_still} frames), and repeat through focus.")
+                         f"(at least {min_still * stride} frames), and repeat through focus.")
+
+    def frames_of(a, b):  # every frame between the first and the last still one the detector looked at
+        return a * stride, (b - 1) * stride + 1
 
     def mean_of(seq, a, b):
-        lo = a + 1 if b - a > 1 else a
-        return np.mean([np.asarray(seq[i], np.float32) for i in range(lo, b)], axis=0, dtype=np.float32)
+        lo, hi = frames_of(a + 1 if b - a > 1 else a, b)
+        acc = np.asarray(seq[lo], np.float64)
+        for i in range(lo + 1, hi):
+            acc = acc + np.asarray(seq[i], np.float64)
+        return (acc / (hi - lo)).astype(np.float32)
 
     avg = [mean_of(frames, a, b) for a, b in pl.runs]
     avg_c = [mean_of(color_frames, a, b) for a, b in pl.runs] if color_frames is not None else None
     pos = np.arange(len(frames), dtype=np.float64) if positions is None else np.asarray(positions, np.float64)
     if len(pos) != len(frames):
         raise ValueError(f"{len(pos)} positions for {len(frames)} frames")
+    pos = pos[::stride]  # of the frames the pauses are counted in
     stop_warn = []
     if travel_um is not None:
         if not (travel_um > 0 and math.isfinite(travel_um)):
@@ -595,7 +664,7 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
         stops = np.arange(len(pl.runs))
     z = stops.astype(np.float64) * step_um * (z_sign or 1)
     _log.info("stepped sweep: %d pauses at frames %s (positions %s), stops %s, step %g um, travel %s",
-              len(pl.runs), [list(p) for p in pl.runs], [float(pos[a]) for a, _ in pl.runs], stops.tolist(), step_um,
+              len(pl.runs), [list(frames_of(*p)) for p in pl.runs], [float(pos[a]) for a, _ in pl.runs], stops.tolist(), step_um,
               travel_um)
     r = reconstruct(avg, z, objective, um_per_px, units.UM, settings=settings, progress=progress,
                     cancelled=cancelled, color_frames=avg_c)
@@ -610,10 +679,10 @@ def reconstruct_stepped(frames: list[np.ndarray], step_um: float, objective: Obj
     used = [pl.runs[i] for i in r["frame_indices"]]
     return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
             "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
-            "stepped_pauses": [list(p) for p in pl.runs], "stepped_stops": stops.tolist(),
+            "stepped_pauses": [list(frames_of(*p)) for p in pl.runs], "stepped_stops": stops.tolist(),
             "stepped_pause_positions": [float(pos[a]) for a, _ in pl.runs], "z_travel_um": travel_um,
             "frames_in": len(frames),
-            "frame_indices": [a for a, _ in used]}
+            "frame_indices": [a * stride for a, _ in used]}
 
 
 

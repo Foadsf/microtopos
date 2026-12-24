@@ -249,18 +249,24 @@ def _stack_job(still, psf, psf_source="nominal", progress=None, cancelled=None):
     return {**r, "notes": notes, "psf_sigma_px": psf, "psf_source": psf_source if psf else None}
 
 
+def _without_fringes(color_frames, lateral_ca):
+    """Colour frames with the objective's lateral chromatic aberration removed, each when it is asked for: a long
+    sweep's colour frames do not fit in memory together."""
+    if color_frames is None or lateral_ca is None:
+        return color_frames
+    return zstack.OnDemandFrames(len(color_frames), lambda k: lateral_ca.apply(color_frames[k]))
+
+
 def _reconstruct_job(*args, color_frames=None, lateral_ca=None, **kw):
     """zstack.reconstruct, with the objective's lateral chromatic aberration removed from the colour frames first
     (colour only; the luma the heights come from is not resampled)."""
-    if color_frames is not None and lateral_ca is not None:
-        color_frames = [lateral_ca.apply(c) for c in color_frames]
+    color_frames = _without_fringes(color_frames, lateral_ca)
     return zstack.reconstruct(*args, color_frames=color_frames, **kw)
 
 
 def _stepped_job(*args, color_frames=None, lateral_ca=None, **kw):
     """zstack.reconstruct_stepped, with the lateral chromatic aberration removed from the colour frames first."""
-    if color_frames is not None and lateral_ca is not None:
-        color_frames = [lateral_ca.apply(c) for c in color_frames]
+    color_frames = _without_fringes(color_frames, lateral_ca)
     return zstack.reconstruct_stepped(*args, color_frames=color_frames, **kw)
 
 
@@ -3242,7 +3248,8 @@ class MainWindow(QMainWindow):
             else:
                 job = Job(_stepped_job, cap.frames, step, obj, um, label="Reconstruction", z_sign=sign, settings=st,
                           color_frames=cap.color_frames, lateral_ca=cap.lateral_ca, step_source=src_text,
-                          travel_um=travel, positions=cap.seqs or None)
+                          travel_um=travel, positions=cap.seqs or None,
+                          stride=cap.pause_stride)
         else:
             job = Job(_reconstruct_job, cap.frames, z, obj, um, unit, zcal, st, label="Reconstruction",
                       sample_pos=sample_pos, z_sign=sign if z is None else None, color_frames=cap.color_frames,

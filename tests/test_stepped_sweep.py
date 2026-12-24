@@ -328,6 +328,26 @@ def test_gui_reconstructs_a_stepped_capture_and_the_knob_calibration_rescales_it
     assert r2["z_status"] == "CALIBRATED" and r2["z_step_um"] == pytest.approx(2 * knob * 1.25)
 
 
+def test_gui_looks_for_the_pauses_at_the_density_the_capture_states(window):
+    """The engine keeps more frames than pauses are looked for on (SweepCapture.pause_stride). With 2, the result's
+    pauses are those of every 2nd frame, and each holds all the frames between its first and its last still one."""
+    from microtopos.live import SweepCapture
+
+    app, w = window
+    obj, _, _, _, step, frames = _sweep(22, "10x / 0.25")
+    w.cmb_obj.setCurrentText(obj.name)
+    w.sp_step_div.setValue(1)
+    w.sp_knob.setValue(round(step, 3))
+    w._knob_edited()
+    w.chk_stepped.setChecked(True)
+    cap = SweepCapture(frames, None, (0.0, 0.0), obj.name, frames[0].shape, True, 1.0, manual=True,
+                       seqs=list(range(len(frames))), optics=obj, pause_stride=2)
+    w._reconstruct(cap)
+    assert _wait(app, lambda: w.result is not None and not w.jobs), w.recent_messages
+    runs = sff.find_plateaus(frames[::2]).runs
+    assert w.result["stepped_pauses"] == [[2 * a, 2 * (b - 1) + 1] for a, b in runs]
+
+
 def test_gui_dial_travel_reaches_the_reconstruction_and_is_cleared_by_the_next_capture(window):
     """The 'Dial travel' box (or microtopos-ctl stepped --travel-mm) is used by the next reconstruction of a stepped
     capture: the stops nothing showed are put back and the heights match the truth across them; Start Z capture

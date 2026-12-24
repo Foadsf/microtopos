@@ -59,9 +59,11 @@ PREVIEW_W = 640
 # A sweep in progress is thinned 2:1 (which keeps the full z range) when it would take more memory than
 # MAX_SWEEP_FRAMES decoded luma frames, or hold more than MAX_SWEEP_JPEG_FRAMES frames. A frame that came with the
 # camera's JPEG is kept as those bytes and decoded again for the reconstruction (KeptJpeg): on the MikrOkular about
-# 0.13 MB instead of 2.1 MB at 1920x1080, so there the second limit applies. It bounds the reconstruction's time.
+# 0.13 MB instead of 2.1 MB at 1920x1080, so there the second limit applies. It bounds the reconstruction's time: on a
+# laptop, a capture of 749 frames took 57 s with a limit of 480 (375 kept) and 121 s with 960, for 0-2.5 % less height
+# error on simulated sweeps.
 MAX_SWEEP_FRAMES = 240
-MAX_SWEEP_JPEG_FRAMES = 960
+MAX_SWEEP_JPEG_FRAMES = 480
 PREROLL = 12
 HOLD_FRAMES = 50  # ~4 s at 12.5 fps
 # A stop marked by the user during a stepped Z capture (LiveEngine.mark_stop): the frames of the first

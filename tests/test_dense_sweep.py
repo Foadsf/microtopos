@@ -237,24 +237,24 @@ def test_a_dense_sweep_that_does_not_fit_in_memory_is_thinned_and_says_so(monkey
 
 
 def test_a_dense_stepped_sweep_has_the_pauses_of_the_thinned_one_averaged_over_all_their_frames():
-    """12 stops of 50 frames with turns of 6. The pauses are those the same sweep has with every 4th frame; the frames
-    in between go into the averages (a pause of k thinned frames now holds 4 (k - 1) + 1)."""
+    """12 stops of 30 frames with turns of 6. The pauses are those the same sweep has with every 2nd frame; the frames
+    in between go into the averages (a pause of k thinned frames now holds 2 (k - 1) + 1)."""
     zs = []
     for k in range(12):
         if k:
             zs += list(np.linspace(-3.3 + 0.6 * (k - 1), -3.3 + 0.6 * k, 8)[1:-1])
-        zs += [-3.3 + 0.6 * k] * 50
+        zs += [-3.3 + 0.6 * k] * 30
     eng, caps = _engine()
     jpegs = [_jpeg(f, 80) for f in _frames(zs, 3.0)]
     for i, j in enumerate(jpegs):
         eng.process_frame(_bgr(j), i * 0.16, i + 1, jpeg=j)
     cap = _finish(eng, caps, jpegs)
-    assert len(cap.frames) == len(zs) == 666 and cap.pause_stride == 4
+    assert len(cap.frames) == len(zs) == 426 and cap.pause_stride == 2
     obj, st = resolve(OBJECTIVE, objset=BUILTIN), zstack.ZSettings(workers=2)
-    thin = zstack.reconstruct_stepped(list(cap.frames[::4]), 0.6, obj, 1.0, z_sign=1, settings=st, positions=range(0, 666, 4))
-    full = zstack.reconstruct_stepped(cap.frames, 0.6, obj, 1.0, z_sign=1, settings=st, positions=range(666),
+    thin = zstack.reconstruct_stepped(list(cap.frames[::2]), 0.6, obj, 1.0, z_sign=1, settings=st, positions=range(0, 426, 2))
+    full = zstack.reconstruct_stepped(cap.frames, 0.6, obj, 1.0, z_sign=1, settings=st, positions=range(426),
                                      stride=cap.pause_stride)
-    assert full["stepped_pauses"] == [[4 * a, 4 * (b - 1) + 1] for a, b in thin["stepped_pauses"]]
+    assert full["stepped_pauses"] == [[2 * a, 2 * (b - 1) + 1] for a, b in thin["stepped_pauses"]]
     assert full["stepped_pause_positions"] == thin["stepped_pause_positions"]
     assert full["stepped_stops"] == thin["stepped_stops"]
 

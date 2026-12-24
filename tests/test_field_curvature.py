@@ -134,6 +134,18 @@ def test_a_sweep_turned_down_is_corrected_with_the_same_sign():
 
 
 # ------------------------------------------------------------------------------------------------ refusals
+def test_the_correction_and_the_capture_resolution_detail_do_not_undo_each_other():
+    """The second fit at capture resolution looks for the focus where it is, on the curved surface: started from heights
+    already corrected, it would put part of the bowl back."""
+    st = zstack.ZSettings(proc_width=W // 2)  # frames wider than the processing width, so the second fit runs
+    ref = _with(_reference(), bowl_um=BOWL_UM)
+    plain, _ = _reconstruct("step", 5, settings=st)
+    corrected, _ = _reconstruct("step", 5, ref, settings=st)
+    assert plain["fine_detail_share"] > 0.1 and corrected["field_curvature"]["applied"]
+    assert corrected["fine_detail_share"] == pytest.approx(plain["fine_detail_share"], abs=1e-6)
+    np.testing.assert_allclose(corrected["height"] + ref.surface(corrected["height"].shape), plain["height"], atol=1e-3)
+
+
 def _with(ref: FieldCurvature, **kw) -> FieldCurvature:
     return FieldCurvature.from_json({**ref.to_json(), **kw})
 

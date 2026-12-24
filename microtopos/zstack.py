@@ -489,10 +489,6 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
                                     backend=st.backend)
     ran |= used  # the guided filter can run on OpenCL even when the focus measure has no OpenCL version
     height[~support] = np.nan
-    curvature = _subtract_field_curvature({"height": height, "height_raw": fit.z_raw}, field_curvature, objective.name,
-                                          (H, W), focus_channel, z_unit, orientation in ("known", "stated"))
-    warnings += curvature.pop("warnings")
-    height, z_raw_map = curvature.pop("height"), curvature.pop("height_raw")
     done("depth")
 
     # 5 ---- all-in-focus at capture resolution ---------------------------------------------------------
@@ -521,6 +517,11 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         fine_offset, fine_noise = fine.result()
         height, fine_share = sff.add_fine_detail(height, fine_offset, fine_noise, max(2, window // 2))
         del fine
+    # only now: the second fit looks for the focus where it is, which is on the curved surface
+    curvature = _subtract_field_curvature({"height": height, "height_raw": fit.z_raw}, field_curvature, objective.name,
+                                          (H, W), focus_channel, z_unit, orientation in ("known", "stated"))
+    warnings += curvature.pop("warnings")
+    height, z_raw_map = curvature.pop("height"), curvature.pop("height_raw")
 
     # colour all-in-focus fusion with the same warps and weights
     edf_rgb = None

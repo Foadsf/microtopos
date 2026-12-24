@@ -80,6 +80,14 @@ IMPORTANT: Real-sample accuracy against a certified roughness or step-height sta
 
 The CPU is the reference and the default. `ZSettings.backend = "opencl"` runs the DoG, Tenengrad and SML focus measures and the guided depth filter through OpenCV's OpenCL path, falls back to the CPU on any error, and the result records every backend that ran (for example `cpu+opencl` when the focus measure has no OpenCL version but the guided filter ran on OpenCL). `microtopos-bench` measures both, synchronised and after warm-up, with a parity check and a negative control. On the development laptop (Intel UHD 620): relative L2 difference 1.1e-7, 3.4 ms with transfers against 3.6 ms on the CPU for one 960×540 frame. That is too small a gain to change the default; a GPU backend has to show an end-to-end improvement first.
 
+== Continuous integration
+
+Every pull request runs the full `pytest` suite on Linux (Python 3.12 and 3.13) and Windows, the slow generalisation matrix, and the check that new tests fail on the base branch. macOS is covered in three parts, because GitHub's hosted Macs are often not available:
+
+* on every pull request, a Linux job checks that each locked dependency has a ready-made package for macOS 14 on Apple silicon and Intel, and `tests/test_macos_branches.py` runs MicroTopos's own macOS code paths on Linux and Windows. Neither runs anything on macOS;
+* the workflow _macOS acceptance_ runs the full suite on a real Mac, started by hand: `gh workflow run macos-acceptance.yml --ref BRANCH`. Use it before a release, and after changes to timing, threads, sockets or window layout;
+* the release workflow below builds the macOS programs on Macs, and each program tests itself there.
+
 == Builds and releases
 
 `packaging/build.py` builds a single-file executable with PyInstaller. Pushing a tag `v*` runs the release workflow:

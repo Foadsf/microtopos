@@ -55,6 +55,7 @@ from .. import (
     distortion,
     edgemtf,
     export,
+    fieldcurvature,
     metrology,
     response,
     rollingshutter,
@@ -68,6 +69,7 @@ from ..calibration import (
     CalibrationStore,
     CalStatus,
     bgr_to_rgb_u8,
+    field_curvature_for,
     flat_source,
     psf_for,
     radiometric_key,
@@ -324,17 +326,26 @@ def _feature_job(r, progress=None, cancelled=None):
                                  noise_floor=metrology.height_noise_floor(r["height"]))
 
 
-def _rescale_job(r, factor, unit, progress=None, cancelled=None):
+def _rescale_job(r, factor, unit, progress=None, cancelled=None, field_curvature=None, oriented=None):
     if progress:
         progress(0.2, "Rescaling heights and recomputing metrology...")
-    return zstack.rescale_heights(r, factor, unit)
+    return zstack.rescale_heights(r, factor, unit, field_curvature=field_curvature, oriented=oriented)
 
 
 DIRECTIONS = {"Unknown": None, "Up (focal plane toward the objective)": 1, "Down (focal plane away from the objective)": -1}
 
 
 def z_key(r: dict) -> str:
-    """Which height maps are the same quantity and may be levelled and blended together in the mosaic."""
+    """Which height maps are the same quantity and may be levelled and blended together in the mosaic. Maps with and
+    without the field-curvature correction differ by the bowl of the objective, so they are kept apart."""
+    return _scale_key(r) + (CURVATURE_KEY if (r.get("field_curvature") or {}).get("applied") else "")
+
+
+CURVATURE_KEY = "|field curvature corrected"
+
+
+def _scale_key(r: dict) -> str:
+    """The part of z_key that says which height scale a map has."""
     unit, orient, stat = units.canon(r["z_unit"]), r.get("z_orientation"), r.get("z_status")
     if unit == units.UM and orient in ("known", "stated") and stat in ("SIMULATED", "CALIBRATED"):
         return "um"
@@ -1472,11 +1483,21 @@ class MainWindow(QMainWindow):
                                       "2-3 field widths. The shading is separated from the moving specimen and stored "
                                       "as this objective's flat, labelled 'estimated'. Needs a locked exposure.")
         self.btn_clear_rad = self._btn("Clear for this objective", self._clear_radiometric)
+        self.btn_curvature = self._btn("Store field curvature  (flat surface)", self._store_field_curvature,
+                                       "Uses the height map now shown, which must be of a flat, textured surface, in µm "
+                                       "with a stated direction. Its smooth bowl is the objective's field curvature: "
+                                       "subtracted from every later map made with this objective and camera mode. "
+                                       "Tilt is not included")
+        self.btn_clear_curvature = self._btn("Clear field curvature", self._clear_field_curvature,
+                                             "Forget the field curvature stored for this objective")
+        self.lbl_curvature = QLabel()
+        self.lbl_curvature.setObjectName("muted")
+        self.lbl_curvature.setWordWrap(True)
         self.lbl_rad = QLabel()
         self.lbl_rad.setObjectName("muted")
         self.lbl_rad.setWordWrap(True)
         return section("3. Dark & flat", self.btn_dark, self.btn_flat, self.btn_flat_est, self.btn_clear_rad,
-                       self.lbl_rad,
+                       self.lbl_rad, self.btn_curvature, self.btn_clear_curvature, self.lbl_curvature,
                        hint="Stored per objective, capture size and exposure. Recommended before measuring roughness; "
                             "optional for viewing.")
 
@@ -2483,6 +2504,44 @@ class MainWindow(QMainWindow):
         self.engine._corrector_key = None
         self._refresh_checklist()
 
+    def _store_field_curvature(self):
+        """Take the displayed height map, of a flat textured surface, as the field-curvature reference of its objective
+        and camera mode (fieldcurvature.measure)."""
+        r = self.result
+        if r is None:
+            self.notify("Capture a height map of a flat, textured surface first.", "warning")
+            return
+        if r.get("z_status") == CalStatus.SIMULATED.value:
+            self.notify("Simulated height map: calibration is only for real cameras (nothing stored).", "warning")
+            return
+        try:
+            ref = fieldcurvature.measure(r, resolve_result(r).dof_um, today())
+        except fieldcurvature.FieldCurvatureError as e:
+            self.notify(f"Field curvature not stored. {e}", "warning")
+            return
+        cal = self.store.get(r["objective"])  # the objective the sweep was made with
+        try:
+            old = fieldcurvature.FieldCurvature.from_json(cal.field_curvature.get(ref.mode, {}))
+        except fieldcurvature.FieldCurvatureError:
+            old = None
+        cal.field_curvature[ref.mode] = ref.to_json()
+        self.store.touch(r["objective"])
+        self.store.save()
+        self._refresh_checklist()
+        change = (f" The previous one had {old.corner_um:+.3g} µm: the difference is how well it repeats." if old else
+                  " Move the surface, sweep and store again to see how well it repeats.")
+        self.notify(f"Field curvature of {ref.objective} stored for {ref.mode} frames: corners {ref.corner_um:+.3g} µm "
+                    f"from the centre, surface within {ref.misfit_um:.2g} µm rms of a smooth bowl.{change} It is "
+                    "subtracted from later height maps, not from this one.", "success")
+
+    def _clear_field_curvature(self):
+        if self._reject_simulator_cal():
+            return
+        self.store.get(self.obj).field_curvature.clear()
+        self.store.touch(self.obj)
+        self.store.save()
+        self._refresh_checklist()
+
     def _show_lateral_line(self, on: bool):
         self.lat_line.setVisible(on)
         if on and self.p_live.data is not None:
@@ -2609,7 +2668,10 @@ class MainWindow(QMainWindow):
             self.store.touch(r["objective"])
             self.store.save()
         old = r
-        self._start_job(Job(_rescale_job, r, factor, unit, label="Z"),
+        ref = (None if r.get("lateral_status") == CalStatus.SIMULATED.value else
+               field_curvature_for(self.store.get(r["objective"]), r["edf"].shape[:2], r.get("focus_channel", "luma")))
+        self._start_job(Job(_rescale_job, r, factor, unit, label="Z", field_curvature=ref,
+                            oriented=new_sign is not None),
                         lambda res: self._replace_result(old, {**res, **meta}), main=True)
 
     def _replace_result(self, old: dict, new: dict):
@@ -2717,10 +2779,18 @@ class MainWindow(QMainWindow):
                f"{old:.4g} µm/div, {r.get('objective')}, {today()}")
         self.set_knob(new, CalStatus.CALIBRATED.value, src)
         self.settings.setValue("z/knob_uncertainty_pct", round(100 * rel_se, 2))
+        # references measured with steps of the old knob value were wrong by the same factor as this result
+        if self.store.rescale_field_curvature(old, new):
+            self.store.save()
+        ref = None
+        if r.get("field_curvature"):
+            ref = fieldcurvature.FieldCurvature.from_json(r["field_curvature"]["reference"])
+            if ref.knob_um_per_div and math.isclose(ref.knob_um_per_div, old, rel_tol=1e-6):
+                ref = ref.rescaled(factor, new)
         step_um = new * divisions if divisions else r["z_step_um"] * factor
         meta = {"z_status": CalStatus.CALIBRATED.value, "z_step_um": step_um, "z_knob_um_per_div": new,
                 "z_source": f"stepped sweep, knob {new:.4g} µm/division ({src})"}
-        self._start_job(Job(_rescale_job, r, factor, units.UM, label="Z"),
+        self._start_job(Job(_rescale_job, r, factor, units.UM, label="Z", field_curvature=ref),
                         lambda res: self._replace_result(r, {**res, **meta}), main=True)
         self.notify(f"Knob calibrated: {new:.4g} µm per division (was {old:.4g}; step {measured:.4g} → "
                     f"{reference_um:g} µm, ±{100 * rel_se:.1f} % from the step fit alone).", "success")
@@ -2813,6 +2883,13 @@ class MainWindow(QMainWindow):
                     if k in c.flats else "—")
                  for k in sorted(set(c.darks) | set(c.flats))]
         self.lbl_rad.setText("\n".join(lines) or "Nothing recorded for this objective.")
+        refs = []
+        for d in c.field_curvature.values():
+            try:
+                refs.append(fieldcurvature.FieldCurvature.from_json(d).describe())
+            except fieldcurvature.FieldCurvatureError:
+                refs.append("a damaged entry (not used)")
+        self.lbl_curvature.setText("Field curvature: " + ("; ".join(refs) or "not measured for this objective") + ".")
         self.lbl_lat.setText(f"{lat_status.value}: {c.lateral_source or 'nominal'}"
                              + (f" ({c.lateral_date})" if c.lateral_date else "")
                              + (f"\n{mode_note}" if mode_note else ""))
@@ -3001,10 +3078,11 @@ class MainWindow(QMainWindow):
     def _legend(self, parts, z) -> str:
         key, _, _, n = parts[0]
         lo, hi = np.nanpercentile(z, [2, 98]) if np.isfinite(z).any() else (0, 0)
+        key, flat, _ = key.partition(CURVATURE_KEY)
         kind = {"um": "calibrated µm"}.get(key, "estimated µm (stored knob scale)" if key.startswith("um~")
                                            else "relative, own scale")
         more = f" · {len(parts) - 1} other group(s) not blended" if len(parts) > 1 else ""
-        return f"height {lo:.3g}–{hi:.3g} {self._key_unit(key)} ({kind}, {n} map(s)){more}"
+        return f"height {lo:.3g}–{hi:.3g} {self._key_unit(key)} ({kind}, {n} map(s){', field curvature corrected' if flat else ''}){more}"
 
     def _draw_height_overlay(self, parts, origin, um):
         """Colour-mapped heights over the image mosaic at their true positions. Each group of comparable maps is
@@ -3215,6 +3293,9 @@ class MainWindow(QMainWindow):
                 "sweep_seq_range": [cap.seqs[0], cap.seqs[-1]] if cap.seqs else None}
         sample_pos = np.asarray(cap.seqs, float) if cap.seqs and z is None else None
         knob_um, knob_status, knob_src = self.knob()
+        curvature = None if cap.simulated else field_curvature_for(cal, cap.shape, cap.focus_channel)
+        optics = {"field_curvature": curvature, "focus_channel": cap.focus_channel}
+        notes = []
         if z is None and self.chk_stepped.isChecked():
             if not cap.manual:
                 # the engine ends a detected sweep when the focus stops moving, i.e. at the first pause
@@ -3232,22 +3313,28 @@ class MainWindow(QMainWindow):
             meta.update(z_status=knob_status, z_knob_um_per_div=knob_um,
                         z_source=f"stepped sweep, {div} division(s) of {knob_um:g} µm ({knob_src})"
                                  + (f", dial travel {travel:g} µm" if travel else ""))
+            if (curvature is not None and curvature.knob_um_per_div
+                    and not math.isclose(curvature.knob_um_per_div, knob_um, rel_tol=1e-3)):
+                notes.append(f"{zstack.FIELD_CURVATURE_NOTE} reference was measured with the knob at "
+                             f"{curvature.knob_um_per_div:.4g} µm per division, this sweep with {knob_um:.4g}: if the "
+                             "knob value was corrected in between, measure the field curvature again.")
             src_text = f"{div} div x {knob_um:g} µm/div, {knob_status.lower()}"
             if cap.stops:  # the user marked each stop: nothing to detect
                 meta["z_source"] += f", {len(cap.stops)} stops marked by hand"
                 colors = [c["color"] for c in cap.stops]
                 job = Job(_marked_job, [c["frame"] for c in cap.stops], step, obj, um, label="Reconstruction",
                           z_sign=sign, settings=st, color_stops=colors if all(c is not None for c in colors) else None,
-                          lateral_ca=cap.lateral_ca, step_source=src_text, travel_um=travel)
+                          lateral_ca=cap.lateral_ca, step_source=src_text, travel_um=travel, **optics)
             else:
                 job = Job(_stepped_job, cap.frames, step, obj, um, label="Reconstruction", z_sign=sign, settings=st,
                           color_frames=cap.color_frames, lateral_ca=cap.lateral_ca, step_source=src_text,
-                          travel_um=travel, positions=cap.seqs or None)
+                          travel_um=travel, positions=cap.seqs or None, **optics)
         else:
             job = Job(_reconstruct_job, cap.frames, z, obj, um, unit, zcal, st, label="Reconstruction",
                       sample_pos=sample_pos, z_sign=sign if z is None else None, color_frames=cap.color_frames,
-                      lateral_ca=cap.lateral_ca)
-        if self._start_job(job, lambda r: self._on_result({**r, **meta}), main=True):
+                      lateral_ca=cap.lateral_ca, **optics)
+        if self._start_job(job, lambda r: self._on_result({**r, **meta, "warnings": r["warnings"] + notes}),
+                           main=True):
             self.notify(f"Focus sweep captured ({len(cap.frames)} frames). Reconstructing…")
 
     def _on_progress(self, job, f, msg):
@@ -3284,7 +3371,8 @@ class MainWindow(QMainWindow):
         if math.hypot(a["pose"][0] - b["pose"][0], a["pose"][1] - b["pose"][1]) > 2.0:
             return "the stage moved"
         if z_key(a) != z_key(b) or z_key(a).startswith("frames"):
-            return "the two maps do not share a calibrated, signed height scale (unit, direction or calibration)"
+            return ("the two maps do not share a calibrated, signed height scale (unit, direction or calibration), or "
+                    "only one is corrected for field curvature")
         return None
 
     def _on_result(self, r: dict):
@@ -3822,6 +3910,7 @@ class MainWindow(QMainWindow):
                 ("Source", f"{r.get('source_id', '—')} (generation {r.get('source_generation', '—')})"),
                 ("Frames used", f"{r['frames_used']} of {r['frames_in']}"),
                 ("Z", z_status_text(r) + (f" · {r['z_source']}" if r.get("z_source") else "")),
+                ("Field curvature", zstack.field_curvature_text(r)),
                 ("Lateral status", r.get("lateral_status")), ("Pixel size", f"{r['um_per_px']:.4f} µm"),
                 ("Calibration revision", r.get("calibration_revision", "—")), ("Focus measure", r["measure"]),
                 ("Compute backend", r.get("backend", "cpu")),
@@ -3878,7 +3967,8 @@ class MainWindow(QMainWindow):
         if path is None and not self._confirm_export(p, what, units.label(r["z_unit"]), invalid):
             return None
         prov = {k: r.get(k) for k in ("label", "result_id", "objective", "z_status", "z_orientation",
-                                      "lateral_status", "form_name", "lambda_s_um", "lambda_c_um", "timestamp")}
+                                      "lateral_status", "form_name", "lambda_s_um", "lambda_c_um", "timestamp",
+                                      "field_curvature")}
         prov["software"] = f"MicroTopos {__version__}"
         try:
             paths = export.export_height(p, fmt, r["sl_surface"], r["um_per_px"], r["z_unit"], prov,

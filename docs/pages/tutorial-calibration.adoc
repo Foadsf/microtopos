@@ -1,5 +1,5 @@
 = Calibration for real units
-:description: Dark and flat frames, lateral scale from a stage micrometer, and the Z scale of a manual focus knob.
+:description: Dark and flat frames, field curvature, lateral scale from a stage micrometer, and the Z scale of a manual focus knob.
 
 Out of the box, MicroTopos measures lateral lengths with the objective's *nominal* scale and heights in *focus frames*. The checklist shows this with yellow chips (*Nominal*, *Frames*). Three calibrations turn them into real units. Each is stored per objective, so you do it once.
 
@@ -15,6 +15,29 @@ Record dark (lamp off):: block the light completely and click. 24 frames are ave
 Record flat (blank, defocused):: put a featureless, highly reflective area under the objective, such as a mirror or a polished blank, defocus it so no texture is visible, and click.
 
 Both are stored per objective, capture size and exposure. Change any of these and the correction switches off until you record again for the new setting. The header chip `DARK/FLAT` shows the state.
+
+== Field curvature (step 3, optional)
+
+An objective is sharp on a slightly curved surface, not on a plane. In a focus sweep the corners of a flat specimen therefore come into focus at a different knob position than the centre, and the height map shows a bowl that is not on the specimen. With the ToupTek camera at 4×/0.10 the corners read about 160 µm away from the centre. MicroTopos can measure that bowl once on a flat surface and subtract it from later maps:
+
+[.steps]
+. Put a *flat, evenly textured* surface under the objective, for example a ground steel flat. Not a polished one (nothing to focus on), nor a turned or cylindrical one.
+. In step 5, tick *Stepped sweeps*, enter the knob's µm per division and state the *Sweep direction*.
+. Capture a height map. Start and finish with the *whole* image out of focus, corners included.
+. In step 3, click *Store field curvature (flat surface)*.
+
+The message states the height of the corners above the centre. To see how well it repeats, move the surface and do it again: the message then gives both values.
+
+What to know about it:
+
+* It is stored per objective, capture size and measured colour channel, and is not converted for any other. A map made in another mode stays uncorrected, with a warning that says why.
+* It is in µm. A map in focus frames or of unknown direction is not corrected; stating its Z scale and direction afterwards (*Set Z…*) corrects it then.
+* The reference surface's own curvature is taken for the optics and appears inverted in every later map. A cylindrical surface is recognised and refused; one curved alike in all directions is not.
+* Tilt is not part of it: the tilt of the surface on the stage cannot be told from a tilt of the optics. Level the map as before.
+* The specimen being measured is never fitted, so its own curvature stays. Form removal (step 6) of order 2 or higher would remove both.
+* It is as good as the Z scale of the sweep it came from. *Calibrate the knob* rescales the references measured with the old knob value; after typing in another value, measure the field curvature again.
+
+The report's provenance names the reference that was subtracted. *Clear field curvature* forgets it.
 
 == Lateral scale (step 4)
 

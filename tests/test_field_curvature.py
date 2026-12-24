@@ -111,7 +111,7 @@ def test_the_bowl_is_measured_on_a_flat_surface_and_the_step_of_another_specimen
     plain, truth = _reconstruct("step", 6)
     fixed, _ = _reconstruct("step", 6, ref)
     assert _rms(_levelled(plain["height"] - truth)) > 7.0
-    assert _rms(_levelled(fixed["height"] - truth)) < 1.0
+    assert _rms(_levelled(fixed["height"] - truth)) < 0.6
     assert _edge_height(fixed["height"]) == pytest.approx(_edge_height(truth), rel=0.05)
     assert abs(_edge_height(plain["height"]) - _edge_height(truth)) > 0.1 * STEP_UM
     # tilt is not the reference's to remove: the specimen's own (6, -4) µm per half width is still there
@@ -125,12 +125,12 @@ def test_the_curvature_of_a_specimen_is_kept():
     """A specimen that is itself a dome keeps its dome: only the reference is subtracted, nothing is fitted to it."""
     fixed, truth = _reconstruct("dome", 7, _reference())
     assert _rms(_levelled(truth)) > 5.0
-    assert _rms(_levelled(fixed["height"] - truth)) < 1.0
+    assert _rms(_levelled(fixed["height"] - truth)) < 0.6
 
 
 def test_a_sweep_turned_down_is_corrected_with_the_same_sign():
     fixed, truth = _reconstruct("step", 6, _reference(), down=True)
-    assert _rms(_levelled(fixed["height"] - truth)) < 1.0
+    assert _rms(_levelled(fixed["height"] - truth)) < 0.6
 
 
 # ------------------------------------------------------------------------------------------------ refusals

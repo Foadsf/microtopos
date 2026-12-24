@@ -349,6 +349,17 @@ The left panel is a checklist; each step shows a status chip.
    record a dark (lights off, any lighting setup, once per exposure). The flat still evens the shading of the
    all-in-focus image and the intensity values; a light changed during a sweep shows in that image, not in the
    heights.
+   *Store field curvature (flat surface)* takes the displayed map of a flat, textured surface as the reference for
+   the bowl that the objective's curved focal surface puts into every map, and subtracts it from later maps before
+   levelling (`fieldcurvature.py`; one coefficient, height ∝ r² from the image centre). It applies only to the same
+   objective, capture size and colour channel, and only to heights in µm of known direction; otherwise the map stays
+   as it is and says why. The specimen is never fitted, so its own curvature stays; tilt is not included. Measured with
+   the ToupTek at 4×/0.10 on five stepped sweeps of two surfaces (19–21 December 2026): 104–115 µm at half the image
+   width, about 160–180 µm in the corners. The value from the 19 December sweep, subtracted from two sweeps made on
+   20 December, left 4 and 10 µm of 106 and 110 µm on the steel beam. Neither surface was a certified flat, so part of
+   that spread may be theirs, and no reference has been captured through the button on the real microscope yet.
+   `microtopos-batch --save-field-curvature REF.json` measures a reference from a recording and
+   `--field-curvature REF.json` applies one (or the program's `calibration.json`).
 4. **Lateral scale**: drag the blue line over a stage micrometer interval and enter its length. Until then all
    lateral lengths are labelled NOMINAL.
 5. **Z scale**: the knob has no encoder. A hand sweep's heights are *relative focus progression* in camera frames

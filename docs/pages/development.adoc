@@ -33,6 +33,7 @@ uv run --group dev pytest               # the same checks as unit tests
 | `registration`, `focus`, `sff`, `zstack` | sweep registration, focus measures, depth fitting and refinement, all-in-focus fusion, the reconstruction pipeline
 | `metrology`, `export` | ISO 25178-style parameters, filters and grains; GSF, TIFF, STL, report bundle and sessions
 | `optics`, `calibration`, `simulator` | objective model, calibration store and radiometric correction, synthetic specimen renderer
+| `fieldcurvature` | the bowl of an objective's focal surface, measured on a flat specimen: when a map may serve as reference and when the reference applies
 | `objectives` | the user's objective list (`objectives.json`): presets, validation, the one name→optics resolver (also for objectives no longer in the list), edits that carry calibrations across renames
 | `gui` | the Qt (PySide6) window, built on pyqtgraph
 |===

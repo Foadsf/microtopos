@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import threading
 from dataclasses import dataclass, field
@@ -60,6 +61,9 @@ class ObjectiveCalibration:
     measured_psf: dict[str, dict] = field(default_factory=dict)
     # estimated radial distortion (distortion.RadialModel JSON + corner_u_px, date) keyed by capture size "WxH"
     distortion: dict[str, dict] = field(default_factory=dict)
+    # field curvature measured on a flat surface (fieldcurvature.FieldCurvature JSON) keyed by fieldcurvature.mode_key:
+    # capture size "WxH", with "/green" for heights measured on the green channel
+    field_curvature: dict[str, dict] = field(default_factory=dict)
 
     @property
     def lateral_status(self) -> CalStatus:
@@ -74,7 +78,8 @@ class ObjectiveCalibration:
     def has_data(self) -> bool:
         """Anything measured or recorded (a revision alone, e.g. after clearing, does not count)."""
         return bool(self.lateral_um_per_px_full or self.z_um_per_frame or self.darks or self.flats
-                    or self.lateral_ca or self.measured_psf or self.distortion)
+                    or self.lateral_ca or self.measured_psf or self.distortion
+                    or self.field_curvature)
 
     ASPECT_TOL = 0.01  # relative aspect-ratio difference below which two frame sizes are the same camera mode shape
 
@@ -167,6 +172,21 @@ def distortion_for(cal: ObjectiveCalibration, shape: tuple[int, int]):
         return RadialModel.from_json(d)
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def field_curvature_for(cal: ObjectiveCalibration, shape: tuple[int, int], channel: str = "luma"):
+    """This objective's field-curvature reference (fieldcurvature.FieldCurvature) for frames of `shape` measured on
+    `channel`; else the one of another camera mode, for the reconstruction to refuse by name rather than leave the
+    heights uncorrected without a word (FieldCurvature.refusal is the one decision whether it applies); else None."""
+    from .fieldcurvature import FieldCurvature, FieldCurvatureError, mode_key
+
+    key = mode_key(shape, channel)
+    for k in sorted(cal.field_curvature, key=lambda k: (k != key, k)):
+        try:
+            return FieldCurvature.from_json(cal.field_curvature[k])
+        except FieldCurvatureError:
+            continue
+    return None
 
 
 FLAT_RECORDED = "recorded on a blank, defocused view"
@@ -288,6 +308,25 @@ class CalibrationStore:
         c.revision += 1
         return c.revision
 
+    def rescale_field_curvature(self, old_knob: float, new_knob: float) -> int:
+        """The knob's µm per division was measured to be `new_knob`, not `old_knob`: scale every field-curvature
+        reference whose heights came from steps of `old_knob` by the same factor. Returns how many were scaled."""
+        from .fieldcurvature import FieldCurvature, FieldCurvatureError
+
+        n = 0
+        with self._lock:
+            for c in self.cals.values():
+                for key, d in c.field_curvature.items():
+                    try:
+                        ref = FieldCurvature.from_json(d)
+                    except FieldCurvatureError:
+                        continue
+                    if ref.knob_um_per_div and math.isclose(ref.knob_um_per_div, old_knob, rel_tol=1e-6):
+                        c.field_curvature[key] = ref.rescaled(new_knob / old_knob, new_knob).to_json()
+                        c.revision += 1
+                        n += 1
+        return n
+
     def save(self) -> None:
         """Atomic, serialised write: each file goes to a temporary name and replaces the old one."""
         if self.directory is None:
@@ -302,7 +341,7 @@ class CalibrationStore:
                     for k in ("lateral_um_per_px_full", "lateral_source", "lateral_date",
                               "lateral_magnification", "lateral_frame",
                               "z_um_per_frame", "z_source", "z_date", "z_uncertainty_pct", "revision",
-                              "flat_sources", "lateral_ca", "measured_psf", "distortion")
+                              "flat_sources", "lateral_ca", "measured_psf", "distortion", "field_curvature")
                 }
                 for kind, d in (("dark", c.darks), ("flat", c.flats)):
                     for key, arr in list(d.items()):

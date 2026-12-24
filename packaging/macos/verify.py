@@ -204,9 +204,12 @@ def verify(zip_path: Path) -> list[str]:
                     if f.read(4) in PROGRAM_MAGICS:
                         programs.append(p)
         otool, lipo = tool("llvm-otool"), tool("llvm-lipo")
+        listing = output_of(otool, "-l", *map(str, programs))  # one "PATH:" line before each file's commands
+        parts = re.split(rf"^({re.escape(str(app))}/.+):$", listing, flags=re.MULTILINE)[1:]
+        infos = {Path(p): load_commands(text) for p, text in zip(parts[::2], parts[1::2], strict=True)}
+        if list(infos) != programs:
+            raise SystemExit(f"llvm-otool described {len(infos)} of {len(programs)} program files")
         with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
-            infos = dict(zip(programs, pool.map(lambda p: load_commands(output_of(otool, "-l", str(p))), programs),
-                             strict=True))
             archs = dict(zip(programs, pool.map(lambda p: output_of(lipo, "-archs", str(p)).split(), programs),
                              strict=True))
         ids = {i["id"] for i in infos.values() if i["id"]}

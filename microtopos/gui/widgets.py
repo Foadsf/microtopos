@@ -17,33 +17,7 @@ from PySide6.QtWidgets import (
 
 from .theme import RADIUS, hex_rgb
 
-STRETCH_LO_PCT, STRETCH_HI_PCT = 0.5, 99.7
-STRETCH_MIN_SPAN = 4.0  # DN: never stretch a flat frame's noise to full contrast
-STRETCH_SMOOTH = 0.3  # weight of the new frame, so the brightness does not flicker frame to frame
 DARK_P99_DN = 40.0  # below this the live image looks black on a 0-255 display
-
-
-def frame_percentile(img: np.ndarray, pct: float) -> float:
-    """Percentile of the finite pixels, on a subsample (the live preview is redrawn several times a second)."""
-    step = max(1, int(np.sqrt(img.size / 40000)))
-    v = img[::step, ::step]
-    v = v[np.isfinite(v)]
-    return float(np.percentile(v, pct)) if v.size else 0.0
-
-
-def stretch_levels(img: np.ndarray, previous: tuple[float, float] | None = None) -> tuple[float, float]:
-    """Display levels (low, high) that spread the frame's own brightness range over the whole grey scale.
-    For display only: the pixel values themselves (and the cursor readout) are unchanged."""
-    lo = frame_percentile(img, STRETCH_LO_PCT)
-    hi = frame_percentile(img, STRETCH_HI_PCT)
-    if hi - lo < STRETCH_MIN_SPAN:
-        lo = max(0.0, 0.5 * (lo + hi) - STRETCH_MIN_SPAN / 2)
-        hi = lo + STRETCH_MIN_SPAN
-    if previous is not None:
-        a = STRETCH_SMOOTH
-        lo, hi = a * lo + (1 - a) * previous[0], a * hi + (1 - a) * previous[1]
-    return lo, hi
-
 
 CHIP_HPAD = 2 * 10 + 2 * 1 + 4  # the chip style sheet's left + right padding and border, plus slack for rounding
 
@@ -220,6 +194,7 @@ class ImagePanel(pg.GraphicsLayoutWidget):
         self.readout.hide()  # its filled background would show as a small box while empty
         self.plot.addItem(self.readout)
         self.data = None
+        self.values = None  # what the cursor reads instead of `data` (set_image)
         self.extra = None  # optional second layer for readout (e.g. confidence)
         self.um_per_px = 1.0
         self.unit = ""
@@ -255,7 +230,10 @@ class ImagePanel(pg.GraphicsLayoutWidget):
             self.empty.setPos(0, 0)
 
     def set_image(self, data: np.ndarray | None, um_per_px: float, levels=None, unit: str = "", rgb: bool = False,
-                  autorange: bool = False):
+                  autorange: bool = False, values: np.ndarray | None = None):
+        """values: what the cursor readout shows when the drawn image is not the data itself, e.g. the camera's
+        B, G, R values under a picture finished for display; same height and width as `data`."""
+        self.values = values if data is not None and values is not None and values.shape[:2] == data.shape[:2] else None
         if data is None:
             self.data = None
             self._show_empty(True)
@@ -333,8 +311,13 @@ class ImagePanel(pg.GraphicsLayoutWidget):
         x, y = p.x() / self.um_per_px, p.y() / self.um_per_px
         h, w = self.data.shape[:2]
         if 0 <= x < w and 0 <= y < h:
-            v = self.data[int(y), int(x)]
-            val = "—" if (np.ndim(v) == 0 and not np.isfinite(v)) else (f"{float(v):.4g} {self.unit}" if np.ndim(v) == 0 else "")
+            v = (self.data if self.values is None else self.values)[int(y), int(x)]
+            if np.ndim(v) == 0:
+                val = f"{float(v):.4g} {self.unit}" if np.isfinite(v) else "—"
+            elif self.values is not None:
+                val = f"R {float(v[2]):.4g}  G {float(v[1]):.4g}  B {float(v[0]):.4g} {self.unit}"
+            else:
+                val = ""
             extra = ""
             if self.extra is not None and self.extra.shape[:2] == (h, w):
                 extra = f"  conf {float(self.extra[int(y), int(x)]):.2f}"

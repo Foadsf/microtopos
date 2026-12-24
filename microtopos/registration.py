@@ -404,7 +404,7 @@ def estimate_breathing_scales(pairs: list[PairRegistration], ref: int,
 
 def register_sweep(frames: list[np.ndarray], ref: int | None = None, factor: int = 2, workers: int = 4,
                    progress=None, cancelled=None, correct_breathing: bool = False,
-                   z: list[float] | None = None, notes: list[str] | None = None
+                   z: list[float] | None = None, notes: list[str] | None = None, stride: int = 1
                    ) -> tuple[list[np.ndarray], list[PairRegistration]]:
     """Register a focus sweep to its reference frame.
 
@@ -415,7 +415,11 @@ def register_sweep(frames: list[np.ndarray], ref: int | None = None, factor: int
     defocus-induced scale errors accumulate along the chain, so the model is translation only.
     With `correct_breathing=True` a per-frame magnification scale (focus breathing) is estimated from the
     pairs' scale steps as a function of `z` and folded into the warps instead; `notes` collects its warnings.
-    Returns warps W_k (reference coords -> frame k coords) and the pair results (pair k = frames k, k+1).
+    Every link of the chain adds its error to all frames beyond it, so a denser sweep drifts further. With
+    `stride` > 1 only every stride-th frame is chained, and the frames between are each registered to the chained
+    frame before them (not with correct_breathing, whose estimate needs consecutive pairs).
+    Returns warps W_k (reference coords -> frame k coords) and the pair results (pair k ends at frame k+1; it starts
+    at frame k, or with `stride` at the chained frame before it).
     """
     n = len(frames)
     if n == 0:
@@ -423,12 +427,16 @@ def register_sweep(frames: list[np.ndarray], ref: int | None = None, factor: int
     if any(fr.shape != frames[0].shape for fr in frames):
         raise ValueError("frames of a sweep must all have the same size")
     ref = n // 2 if ref is None else ref
+    stride = 1 if correct_breathing else max(1, int(stride))
+    # start[k]: the frame that pair k registers frame k + 1 to
+    start = [k + 1 - stride if (k + 1) % stride == 0 else k + 1 - (k + 1) % stride for k in range(n - 1)]
+    lag = [k + 1 - a for k, a in enumerate(start)]
     done = [0]
 
     def job(k):
         if cancelled and cancelled():
             raise RegistrationCancelled()
-        res = register_pair(frames[k], frames[k + 1], factor, "translation",
+        res = register_pair(frames[start[k]], frames[k + 1], factor, "translation",
                             deform_max_side=BREATHING_MAX_SIDE if correct_breathing else 160)
         done[0] += 1
         if progress:
@@ -440,16 +448,15 @@ def register_sweep(frames: list[np.ndarray], ref: int | None = None, factor: int
     steps = np.array([p.warp[:, 2] for p in pairs], np.float64)
     for k, p in enumerate(pairs):
         if not p.ok:
-            nb = [steps[j] for j in range(max(0, k - 3), min(n - 1, k + 4)) if j != k and pairs[j].ok]
+            nb = [steps[j] / lag[j] for j in range(max(0, k - 3), min(n - 1, k + 4)) if j != k and pairs[j].ok]
             if nb:
-                steps[k] = np.median(nb, axis=0)
+                steps[k] = np.median(nb, axis=0) * lag[k]
             elif not p.observable:
                 steps[k] = 0.0  # no evidence of motion either way: do not invent one
     T = np.zeros((n, 2))
-    for k in range(ref + 1, n):
-        T[k] = T[k - 1] + steps[k - 1]
-    for k in range(ref - 1, -1, -1):
-        T[k] = T[k + 1] - steps[k]
+    for k in range(n - 1):
+        T[k + 1] = T[start[k]] + steps[k]
+    T -= T[ref].copy()
 
     if correct_breathing:
         if z is None:

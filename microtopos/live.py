@@ -12,7 +12,9 @@ import logging
 import math
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -48,14 +50,21 @@ from .mosaic import (
 )
 from .optics import Objective
 from .registration import register_pair
-from .sff import MIN_COMPLETENESS
+from .sff import MIN_COMPLETENESS, coarse_stride
 from .sff import completeness as _completeness
 from .stage import StageReadout
 
 _log = logging.getLogger(__name__)
 
 PREVIEW_W = 640
-MAX_SWEEP_FRAMES = 240  # beyond this, the sweep is thinned 2:1 (keeps the full z range)
+# A sweep in progress is thinned 2:1 (which keeps the full z range) when it would take more memory than
+# MAX_SWEEP_FRAMES decoded luma frames, or hold more than MAX_SWEEP_JPEG_FRAMES frames. A frame that came with the
+# camera's JPEG is kept as those bytes and decoded again for the reconstruction (KeptJpeg): on the MikrOkular about
+# 0.13 MB instead of 2.1 MB at 1920x1080, so there the second limit applies. It bounds the reconstruction's time: on a
+# laptop, a capture of 749 frames took 57 s with a limit of 480 (375 kept) and 121 s with 960, for 0-2.5 % less height
+# error on simulated sweeps.
+MAX_SWEEP_FRAMES = 240
+MAX_SWEEP_JPEG_FRAMES = 480
 PREROLL = 12
 HOLD_FRAMES = 50  # ~4 s at 12.5 fps
 # A stop marked by the user during a stepped Z capture (LiveEngine.mark_stop): the frames of the first
@@ -96,9 +105,73 @@ class DwellStill:
     response: object | None = None  # measured camera response used when linearize is on (None: gamma 2.2)
 
 
+@dataclass(frozen=True)
+class FrameRecipe:
+    """What the engine does to a camera frame at one moment: the channel it measures, linearisation, dark/flat
+    correction and white balance. Kept with a frame's JPEG, it gives the same pixels again later, whatever the
+    settings are by then."""
+    focus_channel: str
+    linearize: bool
+    response: object | None
+    corrector: RadiometricCorrector
+    wb_gains: tuple[float, float, float] | None
+
+    def signal(self, bgr: np.ndarray) -> np.ndarray:
+        """The uncorrected single-channel image that is measured (float32, 0..255 scale)."""
+        return focus_signal(bgr, self.focus_channel, self.linearize, self.response)
+
+    def luma_u8(self, bgr: np.ndarray) -> np.ndarray:
+        return _round_u8(self.corrector(self.signal(bgr)))
+
+    def colour(self, bgr: np.ndarray) -> np.ndarray:
+        return apply_white_balance(bgr, self.wb_gains)
+
+
+def _round_u8(corrected: np.ndarray) -> np.ndarray:
+    return np.clip(corrected + 0.5, 0, 255).astype(np.uint8)
+
+
+@dataclass(frozen=True)
+class KeptJpeg:
+    """A sweep frame kept as the camera's JPEG (its bytes, or the recorded .jpg file) instead of decoded pixels."""
+    data: bytes | Path
+    recipe: FrameRecipe
+
+    @property
+    def nbytes(self) -> int:
+        return len(self.data) if isinstance(self.data, bytes) else 0  # a recorded file takes no memory
+
+    def bgr(self) -> np.ndarray:
+        buf = np.frombuffer(self.data, np.uint8) if isinstance(self.data, bytes) else np.fromfile(self.data, np.uint8)
+        img = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size else None
+        if img is None:
+            raise ValueError("a frame of the sweep no longer decodes"
+                             + ("" if isinstance(self.data, bytes) else f" ({self.data})"))
+        return img
+
+
+class SweepFrames(Sequence):
+    """The luma (or, with colour=True, the BGR) frames of a sweep, of which some are kept as JPEG: those are decoded
+    each time they are asked for, into exactly the pixels the live engine measured."""
+
+    def __init__(self, kept: list, colour: bool = False):
+        self._kept, self._colour = kept, colour
+
+    def __len__(self) -> int:
+        return len(self._kept)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return SweepFrames(self._kept[i], self._colour)
+        k = self._kept[i]
+        if not isinstance(k, KeptJpeg):
+            return k
+        return k.recipe.colour(k.bgr()) if self._colour else k.recipe.luma_u8(k.bgr())
+
+
 @dataclass
 class SweepCapture:
-    frames: list  # full-resolution corrected luma, uint8
+    frames: Sequence  # full-resolution corrected luma, uint8 (a SweepFrames when frames were kept as JPEG)
     z: np.ndarray | None  # physical z per frame when known (simulator / motor), else None
     pose: tuple[float, float]  # mosaic camera position at sweep start (preview pixels)
     objective: str
@@ -115,7 +188,7 @@ class SweepCapture:
     preview_shape: tuple[int, int] = (0, 0)  # live preview size at capture (for pinning into the mosaic)
     optics: Objective | None = None  # the objective's optics at capture (the list may be edited before reconstruction)
     manual: bool = False  # True when captured under manual Z override (Space)
-    color_frames: list | None = None  # colour (BGR) frames matching `frames`, when the engine runs in colour mode
+    color_frames: Sequence | None = None  # colour (BGR) frames matching `frames`, when the engine runs in colour mode
     white_balance: tuple[float, float, float] | None = None  # (B, G, R) gains already applied to color_frames
     linearization: str = ""  # LiveEngine.linearization at capture: what the luma values are
     focus_channel: str = "luma"  # LiveEngine.focus_channel at capture: `frames` are this channel of the colour image
@@ -124,6 +197,9 @@ class SweepCapture:
     # corrected luma frames at full resolution, not rounded), "color" (uint8 BGR average or None), "seqs", "stamps",
     # "z"
     stops: list = field(default_factory=list)
+    # The pauses of a stepped capture are looked for on every pause_stride-th frame (zstack.reconstruct_stepped). The
+    # engine sets it so that they are found at the density they were found at when it kept at most 240 frames.
+    pause_stride: int = 1
 
     @property
     def usable(self) -> bool:
@@ -135,7 +211,10 @@ class SweepCapture:
 
 
 class SweepBuffer:
-    """Frames of a sweep in progress with their z, tiles, sequence numbers and times, thinned together."""
+    """Frames of a sweep in progress with their z, tiles, sequence numbers and times, thinned together. A frame is
+    its pixels, or a KeptJpeg (then `bgr` is the same KeptJpeg in colour mode)."""
+
+    COLUMNS = ("frames", "color_frames", "z", "tiles", "seqs", "stamps")
 
     def __init__(self):
         self.frames, self.color_frames, self.z, self.tiles, self.seqs, self.stamps = [], [], [], [], [], []
@@ -149,14 +228,19 @@ class SweepBuffer:
         self.seqs.append(seq)
         self.stamps.append(ts)
 
+    def full(self, frame_bytes: int) -> bool:
+        """Whether the buffer must be thinned before the next frame; frame_bytes: size of one decoded luma frame."""
+        held = sum(f.nbytes if isinstance(f, KeptJpeg) else frame_bytes for f in self.frames)
+        return len(self) >= MAX_SWEEP_JPEG_FRAMES or held >= MAX_SWEEP_FRAMES * frame_bytes
+
     def thin(self):
-        for name in ("frames", "color_frames", "z", "tiles", "seqs", "stamps"):
+        for name in self.COLUMNS:
             setattr(self, name, getattr(self, name)[::2])
 
     def drop_from(self, seq: int) -> None:
         """Remove every frame whose source sequence number is `seq` or later."""
         n = sum(1 for q in self.seqs if q < seq)
-        for name in ("frames", "color_frames", "z", "tiles", "seqs", "stamps"):
+        for name in self.COLUMNS:
             setattr(self, name, getattr(self, name)[:n])
 
     def __len__(self):
@@ -843,7 +927,11 @@ class LiveEngine:
             return
         z = None if any(v is None for v in buf.z) else np.array(buf.z)
         c_frames = list(buf.color_frames) if self.color_mode and all(c is not None for c in buf.color_frames) else None
-        cap = SweepCapture(list(buf.frames), z, pose, self.objective.name, shape, simulated, _completeness(buf.tiles),
+        frames = list(buf.frames)
+        if any(isinstance(f, KeptJpeg) for f in frames):
+            frames = SweepFrames(frames)
+            c_frames = SweepFrames(c_frames, colour=True) if c_frames is not None else None
+        cap = SweepCapture(frames, z, pose, self.objective.name, shape, simulated, _completeness(buf.tiles),
                            list(buf.seqs), list(buf.stamps), getattr(self.source, "source_id", ""),
                            self.source_generation,
                            self.mosaic_generation if mosaic_generation is None else mosaic_generation,
@@ -852,7 +940,7 @@ class LiveEngine:
                            white_balance=self.wb_gains if c_frames is not None else None,
                            linearization=self.linearization(shape), focus_channel=self.focus_channel,
                            lateral_ca=self.lateral_ca_for(shape) if c_frames is not None else None,
-                           stops=list(buf.stops))
+                           stops=list(buf.stops), pause_stride=coarse_stride(len(frames)))
         if self.sync_callbacks:
             self.on_sweep(cap)
         else:
@@ -970,7 +1058,7 @@ class LiveEngine:
                            mosaic_generation=held[8])
             elif self.sm.state == State.Z_SWEEP and len(self._buf) \
                     and _completeness(self._buf.tiles) >= MIN_COMPLETENESS:
-                h, w = self._buf.frames[0].shape
+                h, w = self._frame_shape  # of every frame in the buffer: another size starts a new one
                 sim = self._sweep_simulated
                 self._emit(self._buf, self._sweep_pose, self._n_preroll, (h, w), sim, self._snap.preview_shape,
                            manual=self.sm.override == Override.Z, mosaic_generation=self._sweep_mgen)
@@ -1043,8 +1131,8 @@ class LiveEngine:
                 else "gamma 2.2 assumed (no measured response for this camera and size)")
 
     def _process(self, bgr, truth, fps_in, fps_proc, seq, ts, jpeg=None):
-        raw = focus_signal(bgr, self.focus_channel, self.linearize,
-                           self.response_for(bgr.shape) if self.linearize else None)
+        response = self.response_for(bgr.shape) if self.linearize else None
+        raw = focus_signal(bgr, self.focus_channel, self.linearize, response)
         if raw.shape != getattr(self, "_frame_shape", raw.shape):
             # a camera mode change (or reconnect at another size): motion, sweep and mosaic belong to the old mode
             self.log(f"frame size changed {self._frame_shape[1]}x{self._frame_shape[0]} -> "
@@ -1080,9 +1168,10 @@ class LiveEngine:
                     self._calib_req = None
         raw_luma = bgr_to_luma(bgr, False) if self.linearize else raw
         raw_p995 = float(np.percentile(raw_luma[::4, ::4], 99.5))
-        corr = self._corrector_for(raw.shape)(raw)
+        corrector = self._corrector_for(raw.shape)
+        corr = corrector(raw)
         sat = float(np.mean(raw_luma >= 250))
-        full_u8 = np.clip(corr + 0.5, 0, 255).astype(np.uint8)
+        full_u8 = _round_u8(corr)
         h, w = raw.shape
         pw = min(PREVIEW_W, w)
         ph = round(h * pw / w)
@@ -1196,7 +1285,12 @@ class LiveEngine:
                 self.log(f"view changed (magnification ratio {ev.detail.get('magnification_ratio')})", seq)
             if ev.kind == "objective_change" and self.on_objective_hint:
                 self.on_objective_hint(ev.detail.get("magnification_ratio"))
-        self._preroll.append((full_u8, z_true, tiles, seq, ts, cbgr))
+        # what a sweep keeps of this frame: the camera's JPEG when there is one (far smaller), else the pixels
+        kept, kept_c = full_u8, cbgr
+        if jpeg is not None:
+            kept = KeptJpeg(jpeg, FrameRecipe(self.focus_channel, self.linearize, response, corrector, self.wb_gains))
+            kept_c = kept if self.color_mode else None
+        self._preroll.append((kept, z_true, tiles, seq, ts, kept_c))
         if self._held is not None and (seq > self._held[3] or state == State.PAN):
             held, self._held = self._held, None
             if state != State.PAN:  # the stage moved: the held part no longer belongs to this view
@@ -1206,11 +1300,11 @@ class LiveEngine:
         in_focus = None
         if state == State.Z_SWEEP:
             if self._zcount % self._stride == 0:
-                if len(self._buf) >= MAX_SWEEP_FRAMES:  # a long, slow sweep: thin it 2:1 instead of cutting it
+                if self._buf.full(full_u8.nbytes):  # a long, slow sweep: thin it 2:1 instead of cutting it
                     self._buf.thin()  # sequence numbers are thinned too, so z spacing stays in source frames
                     self._n_preroll = (self._n_preroll + 1) // 2
                     self._stride *= 2
-                self._buf.append(full_u8, z_true, tiles, seq, ts, cbgr)
+                self._buf.append(kept, z_true, tiles, seq, ts, kept_c)
             self._zcount += 1
             self._cov = fm if self._cov is None else np.maximum(self._cov, fm)
             in_focus = fm >= 0.7 * self._cov

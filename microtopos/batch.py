@@ -102,7 +102,7 @@ def run_batch(recording: str | Path, outdir: str | Path, objective: str = "10x /
         if img is None:
             corrupt += 1
             continue
-        eng.process_frame(img, ts, seq)
+        eng.process_frame(img, ts, seq, jpeg=f if f.suffix.lower() == ".jpg" else None)  # as the live replay does
     eng.flush()
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)

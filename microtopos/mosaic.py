@@ -31,6 +31,7 @@ from .registration import (
     correlation_peaks,
     correlation_surface,
     deformation,
+    overlap_shift,
     phase_shift,
     phase_surface,
     surface_peak,
@@ -337,6 +338,59 @@ class Mosaic:
         dx, dy = 2 * dx, 2 * dy
         return self._verified(a32, f32, dx, dy, periodic, derot)
 
+    # Share of the frame two views must have in common to be matched on that part, and its shortest side (px)
+    PART_MIN_OVERLAP = 0.12
+    PART_MIN_SIDE = 40
+    # Separation (registration.overlap_shift) above which a wide search has found one place and not one of several.
+    WIDE_SEPARATION = 2.0
+    WIDE_CANDIDATES = 3  # keyframes searched that way per attempt to find a lost view again (about 10 ms each)
+    WIDE_SEARCH_WIDTH = 160  # band-pass copies are reduced to about this width for the wide search
+
+    def _match_part(self, a_img, f_img, dx: float, dy: float, gate: float | None = None):
+        """_match on the part two views have in common if f is shifted by about (dx, dy) relative to a: (shift, NCC),
+        with the conventions and the checks of _match; NCC -1 when they have too little in common.
+
+        _match correlates whole views, so what they do not share counts as noise and shifts beyond half a frame do not
+        exist for it. On the common part alone the remaining shift is small. The part is cut out before the band-pass:
+        cut from the band-passed views, its two long sides would carry the mirrored border of one view each, which is a
+        good share of a narrow strip. `gate` is the tolerance (full preview px) around (dx, dy) that _match uses to
+        tell the repeats of a periodic view apart."""
+        h, w = a_img.shape
+        ix, iy = 2 * round(dx / 2), 2 * round(dy / 2)
+        ph, pw = h - abs(iy), w - abs(ix)
+        if min(ph, pw) < self.PART_MIN_SIDE or ph * pw < self.PART_MIN_OVERLAP * h * w:
+            return dx, dy, -1.0
+        ay, ax = max(0, -iy), max(0, -ix)
+        a = self._bp(a_img[ay:ay + ph, ax:ax + pw])
+        f = self._bp(f_img[ay + iy:ay + iy + ph, ax + ix:ax + ix + pw])
+        near = {} if gate is None else {"predict": (dx - ix, dy - iy), "gate": gate}
+        # derot=False without track_rotation also keeps these temporary arrays out of rep_cache
+        px, py, q = self._match(a, a, f, f, None, **near, derot=self.track_rotation)
+        sx, sy = float(ix), float(iy)
+        if self._last_rot:
+            # (px, py) is the shift of the centre of the common part. The views are turned about their own centre, so
+            # the lever arm from there to the part's centre in f is turned back
+            lx, ly = ax + ix + (pw - w) / 2, ay + iy + (ph - h) / 2
+            tx, ty = self._to_mosaic(lx, ly, self._last_rot)
+            sx, sy = sx + tx - lx, sy + ty - ly
+        return sx + px, sy + py, q
+
+    def _match_wide(self, a_img, a_bp, f_img, f_bp):
+        """_match for views that share too little for it (down to PART_MIN_OVERLAP) at an unknown shift.
+
+        overlap_shift proposes the shift and _match decides on the common part. NCC 0 when no place stands out.
+        A layout that repeats at two thirds of a view or more can still be taken for its neighbour, as in _match: the
+        two views then agree perfectly at both shifts."""
+        a, f = a_bp.astype(np.float32), f_bp.astype(np.float32)
+        n = max(1, round(a.shape[1] / self.WIDE_SEARCH_WIDTH))
+        if n > 1:
+            size = (a.shape[1] // n, a.shape[0] // n)
+            a, f = (cv2.resize(x, size, interpolation=cv2.INTER_AREA) for x in (a, f))
+        dx, dy, separation = overlap_shift(a, f, self.PART_MIN_OVERLAP)
+        if separation < self.WIDE_SEPARATION:
+            return 2.0 * n * dx, 2.0 * n * dy, 0.0
+        return self._match_part(a_img, f_img, 2.0 * n * dx, 2.0 * n * dy)
+
     # Largest in-plane rotation between two matched views (change since the previous frame, or since the angle
     # estimate the frame is derotated by) that the rotation estimate (affine ECC started from the translation,
     # then a derotated re-match) recovers reliably. Measured on a textured world, 3 worlds x 3 shifts x both signs
@@ -466,7 +520,13 @@ class Mosaic:
                 gdx, gdy, gq = self._match(gf, gb, f, fb, win)
                 if self.track_rotation:
                     gdx, gdy = self._to_mosaic(gdx, gdy, gang)  # the last good frame is raw, at angle gang
-                if gq >= self.WEAK_NCC and math.hypot(gdx, gdy) < 0.5 * min(h, w):
+                found = gq >= self.WEAK_NCC and math.hypot(gdx, gdy) < 0.5 * min(h, w)
+                if not found and self.lost_frames % 3 == 1:  # a jump of most of a view; _relocalize has its own turn
+                    gdx, gdy, gq = self._match_wide(gf, gb, f, fb)
+                    if self.track_rotation:
+                        gdx, gdy = self._to_mosaic(gdx, gdy, gang)
+                    found = gq >= self.LOOP_NCC
+                if found:
                     _log.info("tracking recovered from the last good frame after %d lost frame(s): ncc %.3f",
                               self.lost_frames, gq)
                     self.x, self.y = gxy[0] - gdx, gxy[1] - gdy
@@ -519,7 +579,7 @@ class Mosaic:
         return False, q
 
     def _derotate(self, bp: np.ndarray) -> np.ndarray:
-        """A band-pass view turned back by the current angle estimate (into the mosaic orientation)."""
+        """A view (or its band-pass) turned back by the current angle estimate (into the mosaic orientation)."""
         if not self.track_rotation or abs(self.angle_deg) <= self.ROT_MIN_DEG:
             return bp
         h, w = bp.shape
@@ -578,7 +638,8 @@ class Mosaic:
         return idx[int(order[0])] if k == 1 else [idx[int(i)] for i in order[:k]]
 
     def _relocalize(self, f, fb, win) -> bool:
-        """After losing track, try the keyframes nearest the last known position (bounded work per attempt)."""
+        """After losing track, try the keyframes nearest the last known position (bounded work per attempt): eight as
+        whole views, then the nearest three on whatever part they share with this view."""
         best = None
         fb_k = self._derotate(fb)
         for i in self._nearest(self.x, self.y, k=8):
@@ -586,6 +647,12 @@ class Mosaic:
             dx, dy, q = self._match(k.image, k.bp, f, fb_k, win)
             if q >= self.LOOP_NCC and (best is None or q > best[0]):
                 best = (q, i, dx, dy, self.angle_deg + self._last_rot)
+        if best is None:  # no keyframe shows most of this view: look for one that shows a part of it
+            f_k = self._derotate(f)
+            for i in self._nearest(self.x, self.y, k=self.WIDE_CANDIDATES):
+                dx, dy, q = self._match_wide(self.keyframes[i].image, self.keyframes[i].bp, f_k, fb_k)
+                if q >= self.LOOP_NCC and (best is None or q > best[0]):
+                    best = (q, i, dx, dy, self.angle_deg + self._last_rot)
         if best is None:
             return False
         _, i, dx, dy, rot = best
@@ -740,18 +807,16 @@ class Mosaic:
             new.append(bridge)
             linked.add(bridge[0])
         for i, k in enumerate(self.keyframes[:-1]):
-            if i in linked or k.area != cur.area or math.hypot(cur.x - k.x, cur.y - k.y) > 0.6 * min(h, w):
+            if i in linked or k.area != cur.area:
                 continue
-            # predicted from the current estimate, within the drift this test tolerates
-            dx, dy, q = self._match(k.image, k.bp, cur.image, cur.bp, win,
-                                    predict=(k.x - cur.x, k.y - cur.y),
-                                    gate=0.1 * min(h, w))
+            # predicted from the current estimate, within the drift this test tolerates; NCC -1 if too little in common
+            dx, dy, q = self._match_part(k.image, cur.image, k.x - cur.x, k.y - cur.y, gate=0.1 * min(h, w))
             if q < self.LOOP_NCC:
                 continue
             ex, ey = -dx, -dy  # measured position of j relative to i
             if math.hypot(ex - (cur.x - k.x), ey - (cur.y - k.y)) > 0.1 * min(h, w):
                 continue
-            new.append((i, j, ex, ey, 1.0))
+            new.append((i, j, ex, ey, self._edge_weight(ex, ey, h, w)))
         if not new:
             return
         self.edges += new
@@ -764,6 +829,18 @@ class Mosaic:
     # resolution band-pass thumbnails (Mosaic._bridge_score, ~0.2 ms per pair; on a random-texture world a 50 %
     # overlap scored 0.23-0.25, non-overlapping views at most 0.09) and only the best are matched.
     BRIDGE_CANDIDATES = 3
+    # With track_rotation a join turns a whole area by the angle measured on the part two views share, and later edges
+    # only shift keyframes. Largest angle error of 16 pairs turned by 1.5 deg (320 x 240 px views): 0.11 deg at 15 %
+    # and 20 % in common (2.4 px at 1200 px distance), 0.06 at 25 %, 0.05 at 30 %.
+    TURNED_JOIN_OVERLAP = 0.3
+
+    @staticmethod
+    def _edge_weight(dx: float, dy: float, h: int, w: int) -> float:
+        """Weight of an edge measured between two views dx, dy apart: the inverse of its error, 1 from half a view in
+        common upwards. RMS error of 494 raster-scan edges at low and at normal contrast (px): 0.21 and 0.14 with
+        half a view in common, 0.27 and 0.16 with a quarter, 0.39 and 0.31 with 17 %, 0.48 and 0.32 with 12 %."""
+        share = max(0.0, 1 - abs(dx) / w) * max(0.0, 1 - abs(dy) / h)
+        return min(1.0, 2 * share) ** 0.65
 
     @staticmethod
     def _thumb_spectrum(k: Keyframe) -> np.ndarray:
@@ -787,7 +864,8 @@ class Mosaic:
     def _bridge(self, j: int, linked: set, win) -> tuple | None:
         """Join cur's area to another area that cur's view overlaps; returns the bridge edge or None.
 
-        Only the BRIDGE_CANDIDATES best-ranked keyframes of other areas are matched. On success cur's whole area
+        Only the BRIDGE_CANDIDATES best-ranked keyframes of other areas are matched, first as whole views and then on
+        the part they share (_match_wide). On success cur's whole area
         is moved into the other area's coordinates by the measured rigid transform and takes its id (_join_area).
         With track_rotation the match also measures how cur's area is turned against the other one (an area
         started without a connection defines its own orientation, _new_area), and that rotation is applied too;
@@ -804,6 +882,11 @@ class Mosaic:
         for i in cands:
             k = self.keyframes[i]
             dx, dy, q = self._match(k.image, k.bp, cur.image, cur.bp, win)
+            if q < max(self.LOOP_NCC, 0.72):
+                dx, dy, q = self._match_wide(k.image, k.bp, cur.image, cur.bp)
+                h, w = cur.image.shape
+                if self.track_rotation and (h - abs(dy)) * (w - abs(dx)) < self.TURNED_JOIN_OVERLAP * h * w:
+                    continue  # the next keyframe on the way in shares more
             if q < max(self.LOOP_NCC, 0.72):
                 continue
             # (dx, dy) is the shift of the view centre (of the derotated pair, with track_rotation), and _last_rot

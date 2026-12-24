@@ -16,6 +16,7 @@ Z coordinates
 from __future__ import annotations
 
 import datetime
+import itertools
 import logging
 import math
 import os
@@ -241,22 +242,23 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     tiles = np.array([tile_scores(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32), grid=6)
                       for fr in frames])
     n_in = len(frames)
-    reversal_at = None
+    reversals: list[int] = []
     if z_labels is not None:
         z_all = np.asarray(z_labels, np.float64)
         a, b = sff.monotonic_segments_from_z(z_all)[0]
         idx = np.arange(a, b)
         z = z_all[idx]
-        if b - a < n_in:
-            reversal_at = int(b if a == 0 else a)
+        reversals = [int(e) for e in (a, b) if 0 < e < n_in]
         orientation, scale_used = "known", None
     else:
-        t = sff.find_reversal(tiles)
-        if t is not None:
-            reversal_at = t
-            idx = np.arange(0, t + 1) if t + 1 >= n_in - t else np.arange(t, n_in)
-        else:
-            idx = np.arange(n_in)
+        reversals = sff.find_reversals(tiles)
+        # one pass, both turnaround frames included: the longest that takes the field through focus, because a longer
+        # one that starts or stops at focus has no peak to fit there; the longest of all when none does
+        edges = [0, *reversals, n_in - 1]
+        passes = [(a, b + 1) for a, b in itertools.pairwise(edges)]
+        through = [sff.completeness(tiles[a:b]) >= sff.MIN_COMPLETENESS for a, b in passes]
+        used = max(range(len(passes)), key=lambda k: (through[k], passes[k][1] - passes[k][0]))
+        idx = np.arange(*passes[used])
         keep = sff.drop_pauses(tiles[idx])
         pos = (sample_pos if sample_pos is not None else np.arange(n_in, dtype=np.float64))[idx]
         z = hand_sweep_z(pos, keep)
@@ -269,11 +271,18 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
                             "inverted. State the direction (Z scale step) to fix the sign.")
         if z_unit == units.UM:
             warnings.append("Hand-sweep Z scale assumes a constant knob speed during the sweep.")
+    # the turnaround the pass used starts at (the one it ends at, for the first pass)
+    reversal_at = max((r for r in reversals if r <= int(np.min(idx))), default=reversals[0]) if reversals else None
     if reversal_at is not None:
-        part = "first pass" if int(np.min(idx)) < reversal_at else "return pass"
-        warnings.append(f"Focus direction reversed at frame {reversal_at}; used the longer monotonic part, the "
-                        f"{part} ({len(idx)} of {n_in} frames)"
+        where = f"frame {reversals[0]}" if len(reversals) == 1 else (
+            "frames " + ", ".join(map(str, reversals[:-1])) + f" and {reversals[-1]}")
+        warnings.append(f"Focus direction reversed at {where}; used one monotonic part only, frames {int(np.min(idx))} "
+                        f"to {int(np.max(idx))} ({len(idx)} of {n_in} frames)"
                         + ("; a stated direction refers to that pass." if z_labels is None else "."))
+        if z_labels is None and not through[used]:
+            warnings.append(f"No single pass between the turnarounds took {sff.MIN_COMPLETENESS:.0%} of the field "
+                            "completely through focus; heights where focus lies at the end of the pass are missing or "
+                            "unreliable. Sweep again in one direction.")
     if z_labels is not None and len(idx) > 1:
         # A motorised stage settles at each position, and frames keep arriving meanwhile: several frames share one z.
         # The peak fit runs over consecutive samples, so a window of them spanning one or two distinct z values has no
@@ -498,6 +507,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         "confidence": fit.confidence, "support": support, "um_per_px_capture": um_per_px, "objective": objective.name,
         "objective_spec": objective.to_dict(),
         "frames_in": n_in, "frames_used": int(n), "reversal_at": reversal_at,
+        "reversals": reversals,
         "z_first": float(z[0]), "z_last": float(z[-1]), "fwhm_z": fit.fwhm_z_median,
         "z_orientation": orientation, "z_sign": z_sign if z_labels is None else None,
         "z_um_per_frame_used": scale_used if z_labels is None and z_unit == units.UM else None,

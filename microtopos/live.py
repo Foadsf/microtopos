@@ -47,6 +47,8 @@ from .mosaic import (
 )
 from .optics import Objective
 from .registration import register_pair
+from .sff import MIN_COMPLETENESS
+from .sff import completeness as _completeness
 from .stage import StageReadout
 
 _log = logging.getLogger(__name__)
@@ -55,9 +57,6 @@ PREVIEW_W = 640
 MAX_SWEEP_FRAMES = 240  # beyond this, the sweep is thinned 2:1 (keeps the full z range)
 PREROLL = 12
 HOLD_FRAMES = 50  # ~4 s at 12.5 fps
-# A focus movement is a usable sweep once at least this fraction of the field went blurry -> sharp -> blurry.
-# The live engine, the GUI and the batch tool all decide through this constant (SweepCapture.usable).
-MIN_COMPLETENESS = 0.5
 # A stop marked by the user during a stepped Z capture (LiveEngine.mark_stop): the frames of the first
 # STOP_SETTLE_S after the request are skipped (the stand still shakes from the hand letting go of the knob), the
 # next LiveEngine.stop_frames (default STOP_FRAMES) are averaged into that stop's image, in floating point before
@@ -1230,18 +1229,3 @@ def _crop_rgb_to_view(rgb: np.ndarray | None, tiles_rgb: dict, tile: int, view) 
     if sx1 > sx0 and sy1 > sy0:
         out[sy0 - cy:sy1 - cy, sx0 - cx:sx1 - cx] = rgb[sy0:sy1, sx0:sx1]
     return out
-
-
-def _completeness(tiles: list) -> float:
-    """Fraction of field tiles that went blurry -> sharp -> blurry at some point during the sweep.
-
-    A tile counts if some frame k is clearly sharper (> 0.3 in log energy) than the blurriest frame before it
-    AND than the blurriest frame after it. Later refocusing (sharp again at the end) does not undo that.
-    """
-    if len(tiles) < 5:
-        return 0.0
-    t = np.log(np.asarray(tiles) + 1e-6)
-    before = np.minimum.accumulate(t, axis=0)
-    after = np.minimum.accumulate(t[::-1], axis=0)[::-1]
-    ok = ((t - before) > 0.3) & ((t - after) > 0.3)
-    return float(np.mean(ok.any(axis=0)))

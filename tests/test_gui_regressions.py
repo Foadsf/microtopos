@@ -155,16 +155,17 @@ def test_super_resolution_pixel_size_follows_the_chosen_scale(window, qapp, k, m
 
 
 # ---------------------------------------------------------------- live colour, dead controls
-def test_colour_preview_shows_a_colour_live_image(window, qapp):
+def test_the_live_image_is_in_colour_without_ticking_anything(window, qapp):
+    """It was grey until a checkbox inside Preview options was ticked."""
     w = window
-    w.chk_rgb.setChecked(True)
-    s = _wait_preview(qapp, w, lambda s: s.preview_rgb is not None)
+    assert not w.chk_rgb.isChecked()
+    s = _wait_preview(qapp, w, lambda s: s.colour is not None)
     w._tick()
     assert w.p_live.data.ndim == 3 and w.p_live.data.shape[:2] == s.preview.shape
-    w.chk_rgb.setChecked(False)
-    _wait_for(qapp, lambda: w.engine.snapshot().preview_rgb is None)
+    w.cmb_view.setCurrentIndex(2)  # the measured channel
     w._tick()
     assert w.p_live.data.ndim == 2
+    w.cmb_view.setCurrentIndex(0)
 
 
 def test_no_control_promises_a_camera_bit_depth_that_is_never_requested(window):

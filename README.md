@@ -114,6 +114,12 @@ v0.14.0 adds heights in µm without the even-knob-speed assumption, and makes th
 - **Reconstruct last sweep** keeps the last real sweep: a later focus movement too small to be a sweep no longer
   replaces it (it did on the microscope, losing a 240-frame capture to a 92-frame refocus).
 
+Since v0.14.0, not yet released:
+
+- **The live view opens on a finished picture.** The frames of a raw-Bayer camera (ToupTek) are dark and green. *View* on the Live tab now chooses between **Picture** (colour, levels from the image, automatic white balance, a brightness curve x^0.6 for raw-Bayer cameras only, averaged while still), **Raw camera image** (the newest frame as sent) and **Measured channel** (what heights are computed from). Display only: a test runs the same sweep with and without the picture and requires bit-identical frames, focus values, heights and stacks. The cursor reads the camera's own R, G, B values, and a dark image is still reported however bright it looks.
+- **The automatic white balance is a guess** (grey world, the function behind the *White balance* button): a coloured specimen comes out too grey. The interface says so; pressing the button on something grey replaces it.
+- **Still images are in colour without ticking anything.** *Export still image* and the report bundle write the same files as before and add a display copy (`*.display.png`, `edf_rgb_display.png`) that says in the file and in the JSON that it is display-processed. A colour all-in-focus image still needs *Colour in sweeps and mosaic*, because it keeps every sweep frame in colour (four times the memory).
+
 v0.13.1 fixes defects found in an audit of 0.11–0.13; no feature was removed:
 
 - Measurements no longer crash or hang:
@@ -215,7 +221,8 @@ Grbl controller: **no real camera, stage or Grbl hardware has been used with the
   (serial; opt-in via the `[serial]` extra / `pyserial`; checked against a fake Grbl only), with stage-coupled
   Z-readback and Z-sweep from the GUI stage panel (connect, zero, jog and multi-level Z-sweep).
 - **Multi-aspect/resolution camera & calibration support**; 16-bit PNG recordings are decoded (there is no `Y16`
-  capture mode); colour pipeline: RGB EDF (shown, written to the report bundle as `edf_rgb.png` and kept in
+  capture mode); colour pipeline: RGB EDF (shown, written to the report bundle as `edf_rgb.png`, with the display copy
+  `edf_rgb_display.png`, and kept in
   saved sessions) and RGB mosaic.
 - **Interactive replay transport bar** (`ReplaySource`): pause/resume, seek, single-frame step, playback speed
   and loop, driven from the GUI replay bar — no real camera required.
@@ -272,7 +279,7 @@ One-time set-up so a normal user may open it:
 
 What it delivers: 2046×1536 at up to 6.0 fps or 2×2-binned 1022×768 (full field) at up to 19.7 fps (measured: a
 frame lasts 1562 or 794 rows, or the exposure plus one row when that is longer), 8-bit, demosaiced in
-MicroTopos with the sensor's own colour (white balance is the app's, as for any camera). Exposure 0.1 ms–2 s in
+MicroTopos with the sensor's own colour (white balance is the app's, as for any camera; the brightness curve is for display only). Exposure 0.1 ms–2 s in
 whole sensor rows, from a row time measured on frame periods (106.68 µs full, 64.02 µs binned); analog gain
 1–15.75× (**Gain** under *Advanced camera settings*, `microtopos-ctl gain`, `microtopos-record --gain`). The
 sensor has no automatic exposure: *Automatic exposure* is done in software on the raw frame. The black level is

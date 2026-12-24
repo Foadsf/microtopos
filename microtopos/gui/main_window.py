@@ -67,6 +67,7 @@ from ..calibration import (
     FLAT_ESTIMATED,
     CalibrationStore,
     CalStatus,
+    apply_white_balance,
     bgr_to_rgb_u8,
     flat_source,
     psf_for,
@@ -84,6 +85,7 @@ from ..camera import (
     opencv_threads,
     pick_resolution,
 )
+from ..display import finish_picture, frame_percentile, picture_look, product_look, stretch_levels
 from ..focus import MEASURES
 from ..kinematics import Override, State, guess_objective
 from ..live import MIN_COMPLETENESS, STOP_FRAMES, STOP_FRAMES_MAX, LiveEngine, SweepCapture
@@ -102,13 +104,12 @@ from .widgets import (
     ImagePanel,
     Toast,
     disclosure,
-    frame_percentile,
     section,
-    stretch_levels,
 )
 
 _log = logging.getLogger(__name__)
 
+VIEW_PICTURE, VIEW_RAW, VIEW_MEASURED = range(3)  # the entries of the Live tab's View list, in order
 DEFAULT_LEFT_DOCK_WIDTH = 352  # docks can still grow to fit their controls or a saved layout
 DEFAULT_RIGHT_DOCK_WIDTH = 308
 
@@ -384,6 +385,7 @@ class MainWindow(QMainWindow):
         self.obj = (self.objset.get(str(self.settings.value("objective", ""))) or self.objset.get("10x / 0.25")
                     or self.objset.objectives[0])
         self.engine = LiveEngine(self.store, self.obj)
+        self.engine.colour_view = True
         self.bridge = Bridge()
         self.engine.verbose = verbose
         self._load_white_balance()
@@ -631,22 +633,29 @@ class MainWindow(QMainWindow):
         self.chk_zebra.setToolTip("Magenta stripes where the image is saturated (≥ 250): lower the exposure there")
         self.chk_zebra.setChecked(True)
         preview.addWidget(self.chk_zebra)
-        self.chk_stretch = QCheckBox("Stretch brightness")
-        self.chk_stretch.setToolTip("Display only: spreads a dim image's own brightness range over the full grey scale "
+        self.chk_stretch = QCheckBox("Stretch the measured channel")
+        self.chk_stretch.setToolTip("For View: Measured channel. Display only: spreads a dim image's own brightness range over the full grey scale "
                                     "so you can see it. The recorded frames, measurements and the cursor readout keep "
                                     "the camera's real values; a dim image still gives noisy heights, so fix the light")
         self.chk_stretch.setChecked(self.settings.value("live_stretch", False, type=bool))
         self.chk_stretch.toggled.connect(lambda on: self.settings.setValue("live_stretch", on))
         self._stretch = None
         preview.addWidget(self.chk_stretch)
-        self.chk_rgb = QCheckBox("Colour preview (RGB)")
-        self.chk_rgb.setToolTip("Render the camera's colour frame instead of the luma channel (needs a colour camera)")
+        self._look = None  # display.PictureLook of the live picture; None while another view is shown
+        self._look_for = None  # (picture, white balance gains, the look they ask for)
+        self.chk_rgb = QCheckBox("Colour in sweeps and mosaic")
+        self.chk_rgb.setToolTip("Keeps every frame of a focus sweep in colour as well, for a colour all-in-focus image, "
+                                "and maps the mosaic in colour. Needs about four times the memory for the frames. The "
+                                "live picture and still images are in colour without it; heights do not change")
         self.chk_rgb.toggled.connect(self._set_color_mode)
         preview.addWidget(self.chk_rgb)
-        self.btn_wb = QPushButton("White balance")
-        self.btn_wb.setToolTip("Set the colour balance from the current view (grey world: the mean of the pixels that "
-                               "are neither dark nor clipped becomes neutral). Applies to colour images only, never to "
-                               "the measurement. Right-click to reset.")
+        self.btn_wb = QPushButton()
+        self._name_white_balance()
+        self.btn_wb.setToolTip("Automatic: the picture is balanced continuously so that its average is grey, which is "
+                               "wrong when the specimen itself is coloured. To fix the balance, show something grey or "
+                               "white and press this: that view sets it (grey world: the mean of the pixels that are "
+                               "neither dark nor clipped becomes neutral). Applies to colour images only, never to the "
+                               "measurement. Right-click to return to automatic.")
         self.btn_wb.clicked.connect(self._set_white_balance)
         self.btn_wb.setContextMenuPolicy(Qt.CustomContextMenu)
         self.btn_wb.customContextMenuRequested.connect(lambda _p: self._set_white_balance(reset=True))
@@ -669,6 +678,19 @@ class MainWindow(QMainWindow):
         self.btn_rec.setToolTip("Save incoming camera frames for offline replay")
         self.btn_rec.toggled.connect(self._toggle_record)
         h.addWidget(self.btn_rec)
+        self.cmb_view = QComboBox()
+        self.cmb_view.addItems(["Picture", "Raw camera image", "Measured channel (grey)"])
+        self.cmb_view.setFocusPolicy(Qt.TabFocus)
+        self.cmb_view.setToolTip("Display only; heights, recordings and the cursor readout keep the camera's values.\n"
+                                 "Picture: colour, white-balanced and brightened for looking at, averaged while still.\n"
+                                 "Raw camera image: the newest frame exactly as the camera sent it.\n"
+                                 "Measured channel: the brightness that focus and heights are computed from, after "
+                                 "dark/flat correction.")
+        view = self.settings.value("live_view", VIEW_PICTURE, type=int)
+        self.cmb_view.setCurrentIndex(view if VIEW_PICTURE <= view <= VIEW_MEASURED else VIEW_PICTURE)
+        self.cmb_view.currentIndexChanged.connect(self._set_view)
+        self.chk_stretch.setEnabled(self.cmb_view.currentIndex() == VIEW_MEASURED)
+        h.addLabelled("View", self.cmb_view)
         h.addWidget(disclosure("Preview options", preview))
         self.lbl_live = QLabel()
         self.lbl_live.setObjectName("muted")
@@ -2822,13 +2844,18 @@ class MainWindow(QMainWindow):
 
     # ================================================================== live tick
     def _brightness_note(self, preview: np.ndarray) -> str:
-        """Live-label suffix: says when the display is stretched, and warns when the camera image is very dark."""
-        if self._stretch is not None:
-            return f" · display stretched {self._stretch[0]:.0f}–{self._stretch[1]:.0f} DN"
+        """Live-label suffix: warns when the camera image is very dark, however bright the display makes it, and says
+        what the display does to the camera's values."""
+        note = ""
         p99 = frame_percentile(preview, 99)
         if p99 < DARK_P99_DN:
-            return f" · very dark image (99 % of pixels ≤ {p99:.0f} DN): press Set once (the camera re-chooses its gain), check the light, or tick Stretch brightness"
-        return ""
+            note = (f" · very dark image (99 % of pixels ≤ {p99:.0f} DN): press Set once (the camera re-chooses its "
+                    "gain) or check the light")
+        if self._look is not None:
+            note += f" · display only: {self._look.brief()}"
+        elif self._stretch is not None:
+            note += f" · display stretched {self._stretch[0]:.0f}–{self._stretch[1]:.0f} DN"
+        return note
 
     def _tick(self):
         self._refresh_readback()
@@ -2841,19 +2868,30 @@ class MainWindow(QMainWindow):
         um_prev = (self.obj.nominal_um_per_px(pw) if self.sim_source is not None
                    else cal.um_per_px(pw, self.obj, s.preview.shape[0]))
         self.um_preview = um_prev
-        if self.chk_stretch.isChecked():
-            self._stretch = stretch_levels(s.preview, self._stretch)
-            levels = self._stretch
-        else:
-            self._stretch = None
+        view = self.cmb_view.currentIndex()
+        frame = None
+        if view != VIEW_MEASURED and s.colour is not None:
+            frame = s.colour.picture_bgr if view == VIEW_PICTURE else s.colour.camera_bgr
+        previous_look, self._look = self._look, None
+        previous_stretch, self._stretch = self._stretch, None
+        if frame is None or frame.shape[:2] != s.preview.shape:  # the measured channel
             levels = (0, 255)
-        if self.chk_rgb.isChecked() and s.preview_rgb is not None and s.preview_rgb.shape[:2] == s.preview.shape:
-            # colour view of the same preview; the stretch (display only) maps the same DN range onto 0-255
-            lo, hi = levels
-            rgb = np.clip((s.preview_rgb.astype(np.float32) - lo) * (255.0 / max(hi - lo, 1e-6)), 0, 255)
-            self.p_live.set_image(rgb.astype(np.uint8), um_prev, unit="DN", rgb=True)
-        else:
+            if self.chk_stretch.isChecked():
+                levels = self._stretch = stretch_levels(s.preview, previous_stretch)
             self.p_live.set_image(s.preview, um_prev, levels=levels, unit="DN")
+        else:  # the cursor reads the camera's own values under either colour view
+            if view == VIEW_PICTURE:
+                gains = self.engine.wb_gains
+                balanced = apply_white_balance(frame, gains)
+                if self._look_for is None or self._look_for[0] is not frame or self._look_for[1] != gains:
+                    # once per camera frame: the window redraws more often than a slow camera delivers
+                    self._look_for = (frame, gains, picture_look(balanced, balanced=gains is not None,
+                                                                 linear=self.engine.focus_channel == "green"))
+                self._look = self._look_for[2].eased_from(previous_look)
+                shown = finish_picture(balanced, self._look)
+            else:
+                shown = bgr_to_rgb_u8(frame)
+            self.p_live.set_image(shown, um_prev, unit="DN", rgb=True, values=s.colour.camera_bgr)
         ov = None
         if self.chk_focus.isChecked() and s.in_focus is not None:
             r, g, b = hex_rgb(self.t["overlay_focus"])
@@ -2910,9 +2948,12 @@ class MainWindow(QMainWindow):
             self._cal_err_shown = self.engine.calib_error
             self.notify(self.engine.calib_error, "warning")
         self.lbl_live.setText((f"● REC {self.source.rec_frames} frames · " if rec else "") +
-                              f"{s.frame_shape[1]}×{s.frame_shape[0]} capture · preview {um_prev:.3f} µm/px · "
-                              f"{'averaging ' + str(min(s.dwell_frames, 8)) + ' frames' if s.state == State.DWELL else ''}"
+                              f"{s.frame_shape[1]}×{s.frame_shape[0]} capture · preview {um_prev:.3f} µm/px"
+                              + (f" · averaging {min(s.dwell_frames, 8)} frames"
+                                 if s.state == State.DWELL and view != VIEW_RAW else "")
                               + self._brightness_note(s.preview))
+        self.lbl_live.setToolTip("" if self._look is None else f"Display only: {self._look.describe()}. The cursor "
+                                 "reads the camera's own values.")
         if isinstance(self.source, ReplaySource):
             self._replay_sync_button()
             # The slider follows every frame the player publishes, playing or stepped while paused. It is left alone
@@ -3439,9 +3480,11 @@ class MainWindow(QMainWindow):
         cal = self.store.get(self.obj)
         um = self.obj.nominal_um_per_px(w) if self.sim_source is not None else cal.um_per_px(w, self.obj, h)
         psf, psf_src = psf_for(cal, self.obj, (h, w), um)
+        channel = self.engine.focus_channel  # of these frames, whatever source is open when the job ends
         job = Job(_stack_job, still, psf if self.sr_deconvolve else None, psf_src, label="Stack")
         self.sr_job = job
         self._start_job(job, lambda r: self._on_sr({**r, "kind": "stack", "um_per_px": um, "scale": 1,
+                                                     "white_balance": still.wb_gains, "focus_channel": channel,
                                                      "input": still.frames[0]}))
 
     def _run_sr(self):
@@ -3511,6 +3554,15 @@ class MainWindow(QMainWindow):
         self.btn_card_z.setVisible(r.get("z_orientation") != "known" and r.get("z_status") != "SIMULATED")
         self.card.show()
 
+    def _show_colour_product(self, product: dict, bgr: np.ndarray, um_per_px: float) -> str:
+        """Show a colour still or all-in-focus image the way the View list asks for. Returns what the label adds."""
+        if self.cmb_view.currentIndex() == VIEW_PICTURE and product.get("kind") != "hdr":  # HDR: tone-mapped already
+            look = product_look(product, bgr)
+            self.p_edf.set_image(finish_picture(bgr, look), um_per_px, unit="DN", rgb=True, values=bgr)
+            return f" · display only: {look.brief()}"
+        self.p_edf.set_image(bgr_to_rgb_u8(bgr), um_per_px, unit="DN", rgb=True, values=bgr)
+        return ""
+
     def _show_result(self):
         r = self.result
         self._update_card()
@@ -3518,8 +3570,9 @@ class MainWindow(QMainWindow):
             widget.setVisible(r is not None)
         if self.cmb_edf.currentIndex() == 1 and self.sr_result is not None:
             sr = self.sr_result
-            if sr.get("colour") is not None and self.chk_rgb.isChecked():
-                self.p_edf.set_image(bgr_to_rgb_u8(np.clip(sr["colour"], 0, 255)), sr["um_per_px"], unit="DN", rgb=True)
+            shown_as = ""
+            if sr.get("colour") is not None and self.cmb_view.currentIndex() != VIEW_MEASURED:
+                shown_as = self._show_colour_product(sr, np.clip(sr["colour"], 0, 255), sr["um_per_px"])
             else:
                 self.p_edf.set_image(np.clip(sr["image"], 0, 255), sr["um_per_px"], levels=(0, 255), unit="DN",
                                      autorange=True)
@@ -3530,15 +3583,18 @@ class MainWindow(QMainWindow):
             elif sr.get("kind") == "stack":
                 self.lbl_edf.setText(f"Stack of {sr['frames_used']} still frames on the camera's pixel grid"
                                      + (" + Richardson-Lucy" if sr["rl_iterations"] else "")
-                                     + " · " + "; ".join(sr.get("notes", [])))
+                                     + " · " + "; ".join(sr.get("notes", [])) + shown_as)
             else:
                 self.lbl_edf.setText(f"Experimental: {sr.get('scale', 2)}× (linear) drizzle + Richardson-Lucy of the "
                                      "centre crop; a display image, not a measured resolution gain")
         elif r is not None:
             um_cap = r["um_per_px_capture"]
             edf_rgb = r.get("edf_rgb")  # colour all-in-focus (fused with the grey weights) when the sweep was colour
+            shown_as = ""
+            if edf_rgb is not None and self.cmb_view.currentIndex() == VIEW_MEASURED:
+                edf_rgb = None
             if edf_rgb is not None:
-                self.p_edf.set_image(edf_rgb, um_cap, unit="DN", rgb=True)
+                shown_as = self._show_colour_product(r, edf_rgb[..., ::-1], um_cap)
             else:
                 self.p_edf.set_image(r["edf"], um_cap, levels=(0, 255), unit="DN")
             if self.chk_grains.isChecked() and "watershed_labels" in r:
@@ -3552,7 +3608,7 @@ class MainWindow(QMainWindow):
             else:
                 self.p_edf.set_overlay(None)
             self.lbl_edf.setText(f"{r['frames_used']} of {r['frames_in']} frames fused · {r.get('grain_count', 0)} "
-                                 "watershed regions (image-based)" + (" · colour" if edf_rgb is not None else ""))
+                                 "watershed regions (image-based)" + (" · colour" + shown_as if edf_rgb is not None else ""))
         if r is None:
             self._render_report()
             return
@@ -3905,13 +3961,16 @@ class MainWindow(QMainWindow):
                 "scale_linear": sr.get("scale", 1), "frames_used": sr.get("frames_used"),
                 "frames_rejected": sr.get("frames_rejected"), "notes": sr.get("notes", []),
                 "noise_sigma_single": sr.get("noise_sigma_single"), "noise_sigma_stack": sr.get("noise_sigma_stack"),
-                "rl_iterations": sr.get("rl_iterations"), "values": sr.get("values", "camera DN")}
+                "rl_iterations": sr.get("rl_iterations"), "values": sr.get("values", "camera DN"),
+                "white_balance": sr.get("white_balance")}
         try:
             if sr.get("kind") == "hdr":  # the radiance itself, not the tone-mapped display image
                 paths = export.export_still(p, sr["radiance"], sr["um_per_px"], prov, sr.get("radiance_colour"),
                                             colour_float=True)
             else:
-                paths = export.export_still(p, sr["image"], sr["um_per_px"], prov, sr.get("colour"))
+                colour = sr.get("colour")
+                look = product_look(sr, np.clip(colour, 0, 255)) if colour is not None else None
+                paths = export.export_still(p, sr["image"], sr["um_per_px"], prov, colour, look=look)
             self.notify(f"Saved {paths[0]} (+ {len(paths) - 1} file(s))", "success")
         except OSError as e:
             self.notify(f"Export failed, nothing written: {e}", "danger")
@@ -4055,13 +4114,19 @@ class MainWindow(QMainWindow):
             gains = None
         self.engine.wb_gains = gains if gains is not None and len(gains) == 3 and all(v > 0 for v in gains) else None
 
+    def _name_white_balance(self):
+        """The button says which balance the picture has."""
+        self.btn_wb.setText("White balance: automatic" if self.engine.wb_gains is None else "White balance: set")
+
     def _set_white_balance(self, reset: bool = False):
         """Grey-world white balance from the newest camera frame (calibration.white_balance_gains), stored in the
         settings; reset=True removes it."""
         if reset:
             self.engine.wb_gains = None
             self.settings.remove("white_balance")
-            self.notify("White balance reset: colour images show the camera's own balance.", "success")
+            self._name_white_balance()
+            self.notify("White balance is automatic again: a guess from each picture. Colour data in saved files keeps "
+                        "the camera's own balance.", "success")
             return
         item = self.source.latest() if self.source is not None else None
         if item is None or item[0] is None or item[0].ndim != 3:
@@ -4074,8 +4139,14 @@ class MainWindow(QMainWindow):
             return
         self.engine.wb_gains = gains
         self.settings.setValue("white_balance", list(gains))
+        self._name_white_balance()
         self.notify(f"White balance set from this view: gains B {gains[0]:.3f}, G 1, R {gains[2]:.3f} "
                     "(colour images only).", "success")
+
+    def _set_view(self, view: int):
+        self.settings.setValue("live_view", view)
+        self.chk_stretch.setEnabled(view == VIEW_MEASURED)
+        self._show_result()  # the All-in-focus tab follows the same choice
 
     def _set_color_mode(self, on: bool):
         self.color_mode = bool(on)

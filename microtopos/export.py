@@ -10,11 +10,14 @@ import platform
 import shutil
 import struct
 import tempfile
+import zlib
 from pathlib import Path
 
 import cv2
 import numpy as np
 import tifffile
+
+from .display import PictureLook, finish_picture, product_look
 
 
 class ExportError(OSError):
@@ -42,6 +45,15 @@ def _png_bytes(img: np.ndarray) -> bytes:
     if not ok:
         raise ExportError("PNG encoding failed")
     return buf.tobytes()
+
+
+def display_png(bgr: np.ndarray, look: PictureLook) -> bytes:
+    """A colour image finished for looking at (display.finish_picture), as a PNG whose Description says so."""
+    png = _png_bytes(cv2.cvtColor(finish_picture(bgr, look), cv2.COLOR_RGB2BGR))
+    chunk = b"tEXt" + b"Description\0" + f"Display-processed, not camera values: {look.describe()}".encode("latin-1")
+    head = 8 + 25  # the PNG signature and the IHDR chunk; text goes after them
+    return (png[:head] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", zlib.crc32(chunk))
+            + png[head:])
 
 
 def write_mask_png(path: Path | str, valid: np.ndarray) -> Path:
@@ -225,11 +237,13 @@ def write_float32_tiff(filepath: Path | str, height_map: np.ndarray, pixel_um: f
 
 
 def export_still(path: Path | str, image: np.ndarray, um_per_px: float, provenance: dict,
-                 colour: np.ndarray | None = None, colour_float: bool = False) -> list[Path]:
+                 colour: np.ndarray | None = None, colour_float: bool = False,
+                 look: PictureLook | None = None) -> list[Path]:
     """A still-image product (stack, super-resolution, HDR): the luma as a 32-bit float TIFF in the product's own
     units (camera DN, or relative radiance for HDR; never heights), the colour version as a 16-bit RGB TIFF
     (DN x 257) beside it when there is one (colour_float: 32-bit float RGB in the product's units, for radiance),
-    and the provenance JSON. Returns the paths written."""
+    and the provenance JSON. look: also write the colour version finished for looking at, as `<name>.display.png`,
+    marked display-processed in the file and in the JSON. Returns the paths written."""
     path = Path(path)
     paths = [path]
     write_float32_tiff(path, image, um_per_px)
@@ -240,6 +254,9 @@ def export_still(path: Path | str, image: np.ndarray, um_per_px: float, provenan
         px_per_cm = 1e4 / max(um_per_px, 1e-4)
         tifffile.imwrite(buf, rgb, photometric="rgb", resolution=(px_per_cm, px_per_cm), resolutionunit="CENTIMETER")
         paths.append(_atomic_bytes(path.with_suffix(".rgb.tif"), buf.getvalue()))
+        if look is not None:
+            paths.append(_atomic_bytes(path.with_suffix(".display.png"), display_png(np.clip(colour, 0, 255), look)))
+            provenance = {**provenance, "display_picture": look.as_dict()}
     paths.append(write_sidecar(path.with_suffix(".json"), {**provenance, "um_per_px": um_per_px,
                                                            "values": provenance.get("values", "camera DN"),
                                                            "files": [p.name for p in paths]}))
@@ -263,7 +280,8 @@ def _jsonable(v):
 
 def write_report_bundle(folder: Path | str, result: dict, versions: dict) -> list[Path]:
     """report.json (all scalar results + provenance), summary.csv, edf.png, confidence.png, valid_mask.png, and
-    edf_rgb.png when the sweep was captured in colour.
+    edf_rgb.png when the sweep was captured in colour, with edf_rgb_display.png, the same image finished for looking
+    at (marked display-processed in the file, its numbers under edf_rgb_display in report.json).
 
     Every file is produced in a staging folder and checked first; only a complete bundle is moved into place,
     so a failed encoder or a full disk never leaves a partial bundle that looks complete.
@@ -272,6 +290,12 @@ def write_report_bundle(folder: Path | str, result: dict, versions: dict) -> lis
     out.mkdir(parents=True, exist_ok=True)
     meta = {k: _jsonable(v) for k, v in result.items() if not isinstance(v, np.ndarray)}
     meta["software"] = {"python": platform.python_version(), **versions}
+    rgb = result.get("edf_rgb")  # colour all-in-focus, RGB uint8 (zstack.reconstruct with colour frames)
+    bgr = (cv2.cvtColor(np.ascontiguousarray(rgb, np.uint8), cv2.COLOR_RGB2BGR)
+           if isinstance(rgb, np.ndarray) and rgb.ndim == 3 and rgb.shape[2] == 3 else None)
+    if bgr is not None:
+        look = product_look(result, bgr)
+        meta["edf_rgb_display"] = look.as_dict()
     stage = Path(tempfile.mkdtemp(prefix=".microtopos-report-", dir=out))
     try:
         files = {"report.json": json.dumps(meta, indent=2, allow_nan=False).encode("utf-8")}
@@ -283,9 +307,9 @@ def write_report_bundle(folder: Path | str, result: dict, versions: dict) -> lis
                 wr.writerow([k, "" if v is None else v])
         files["summary.csv"] = csv_buf.getvalue().encode("utf-8")
         files["edf.png"] = _png_bytes(np.clip(result["edf"], 0, 255).astype(np.uint8))
-        rgb = result.get("edf_rgb")  # colour all-in-focus, RGB uint8 (zstack.reconstruct with colour frames)
-        if isinstance(rgb, np.ndarray) and rgb.ndim == 3 and rgb.shape[2] == 3:
-            files["edf_rgb.png"] = _png_bytes(cv2.cvtColor(np.ascontiguousarray(rgb, np.uint8), cv2.COLOR_RGB2BGR))
+        if bgr is not None:
+            files["edf_rgb.png"] = _png_bytes(bgr)
+            files["edf_rgb_display.png"] = display_png(bgr, look)
         if isinstance(result.get("confidence"), np.ndarray):
             files["confidence.png"] = _png_bytes(np.clip(result["confidence"] * 255, 0, 255).astype(np.uint8))
         if isinstance(result.get("height"), np.ndarray):

@@ -1,7 +1,9 @@
 """Z-stack reconstruction: segment -> register -> focus volume -> depth -> refine -> all-in-focus -> metrology.
 
 Depth and metrology run at a processing resolution (<= proc_width px wide); the all-in-focus image is fused
-at the capture resolution. Qt-free, so it runs in a worker thread and in the self-tests.
+at the capture resolution. In the same pass over the full frames the depth is fitted a second time, with the smaller
+focus window that resolution allows, and what it adds beyond its own noise goes into the height map (fine_depth;
+`fine_detail_share` in the result, None when the frames are not wider than proc_width). Qt-free, so it runs in a worker thread and in the self-tests.
 
 Z coordinates
   * z_labels given (simulator truth or a measured drive): physical, signed z per frame; orientation "known".
@@ -16,6 +18,7 @@ Z coordinates
 from __future__ import annotations
 
 import datetime
+import itertools
 import logging
 import math
 import os
@@ -66,6 +69,7 @@ class ZSettings:
     memory_fraction: float = 0.8  # refuse a job whose estimated peak exceeds this share of available memory
     backend: str = "cpu"  # "cpu" (reference) or "opencl" (focus measure + guided filter; CPU fallback; see backend.py)
     correct_breathing: bool = False  # EXPERIMENTAL: per-frame magnification drift from the pair scales, folded into the warps
+    fine_depth: bool = True  # frames wider than proc_width: add relief detail from a second fit at capture resolution
     allow_tiling: bool = True  # strip-wise (tiled) reconstruction to bound peak memory when RAM is tight
 
 
@@ -277,22 +281,23 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     tiles = np.array([tile_scores(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32), grid=6)
                       for fr in frames])
     n_in = len(frames)
-    reversal_at = None
+    reversals: list[int] = []
     if z_labels is not None:
         z_all = np.asarray(z_labels, np.float64)
         a, b = sff.monotonic_segments_from_z(z_all)[0]
         idx = np.arange(a, b)
         z = z_all[idx]
-        if b - a < n_in:
-            reversal_at = int(b if a == 0 else a)
+        reversals = [int(e) for e in (a, b) if 0 < e < n_in]
         orientation, scale_used = "known", None
     else:
-        t = sff.find_reversal(tiles)
-        if t is not None:
-            reversal_at = t
-            idx = np.arange(0, t + 1) if t + 1 >= n_in - t else np.arange(t, n_in)
-        else:
-            idx = np.arange(n_in)
+        reversals = sff.find_reversals(tiles)
+        # one pass, both turnaround frames included: the longest that takes the field through focus, because a longer
+        # one that starts or stops at focus has no peak to fit there; the longest of all when none does
+        edges = [0, *reversals, n_in - 1]
+        passes = [(a, b + 1) for a, b in itertools.pairwise(edges)]
+        through = [sff.completeness(tiles[a:b]) >= sff.MIN_COMPLETENESS for a, b in passes]
+        used = max(range(len(passes)), key=lambda k: (through[k], passes[k][1] - passes[k][0]))
+        idx = np.arange(*passes[used])
         keep = sff.drop_pauses(tiles[idx])
         pos = (sample_pos if sample_pos is not None else np.arange(n_in, dtype=np.float64))[idx]
         z = hand_sweep_z(pos, keep)
@@ -305,11 +310,18 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
                             "inverted. State the direction (Z scale step) to fix the sign.")
         if z_unit == units.UM:
             warnings.append("Hand-sweep Z scale assumes a constant knob speed during the sweep.")
+    # the turnaround the pass used starts at (the one it ends at, for the first pass)
+    reversal_at = max((r for r in reversals if r <= int(np.min(idx))), default=reversals[0]) if reversals else None
     if reversal_at is not None:
-        part = "first pass" if int(np.min(idx)) < reversal_at else "return pass"
-        warnings.append(f"Focus direction reversed at frame {reversal_at}; used the longer monotonic part, the "
-                        f"{part} ({len(idx)} of {n_in} frames)"
+        where = f"frame {reversals[0]}" if len(reversals) == 1 else (
+            "frames " + ", ".join(map(str, reversals[:-1])) + f" and {reversals[-1]}")
+        warnings.append(f"Focus direction reversed at {where}; used one monotonic part only, frames {int(np.min(idx))} "
+                        f"to {int(np.max(idx))} ({len(idx)} of {n_in} frames)"
                         + ("; a stated direction refers to that pass." if z_labels is None else "."))
+        if z_labels is None and not through[used]:
+            warnings.append(f"No single pass between the turnarounds took {sff.MIN_COMPLETENESS:.0%} of the field "
+                            "completely through focus; heights where focus lies at the end of the pass are missing or "
+                            "unreliable. Sweep again in one direction.")
     if z_labels is not None and len(idx) > 1:
         # A motorised stage settles at each position, and frames keep arriving meanwhile: several frames share one z.
         # The peak fit runs over consecutive samples, so a window of them spanning one or two distinct z values has no
@@ -400,7 +412,8 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
 
         # 4 ---- depth -------------------------------------------------------------------------------------
         step("depth", 0.5, "Fitting depth and confidence...")
-        fit = sff.fit_depth(fv, z, st.conf_threshold)
+        half_window = sff.peak_half_window(fv[:, ::sff.WIDTH_STRIDE, ::sff.WIDTH_STRIDE], z)
+        fit = sff.fit_depth(fv, z, st.conf_threshold, half_window)
         wts = sff.softmax_weights_inplace(fv)  # fv is not needed any more: becomes the fusion weights
         del fv
         for k in range(n):
@@ -485,14 +498,29 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     # 5 ---- all-in-focus at capture resolution ---------------------------------------------------------
     step("edf", 0.62, "Fusing all-in-focus image...")
     acc = sff.EDFAccumulator((H, W))
+    fine = None
+    if st.fine_depth and f > 1.0 and half_window > 0 and np.isfinite(height).any():
+        centre = np.where(np.isfinite(height), height, np.nanmedian(height)).astype(np.float32)
+        fine = sff.FinePeak(cv2.resize(centre, (W, H), interpolation=cv2.INTER_LINEAR), half_window)
+        window_f, psf_f = objective.focus_window_px(um_per_px), objective.psf_sigma_px(um_per_px)
     for j, i in enumerate(idx):
         check_cancel()
         Wf = rescale_warp(warps[j], f)
         fr = warp_to_reference(frames[i].astype(np.float32), Wf)
+        if fine is not None:
+            fm, used = focus_map_backend(fr, st.measure, window_f, psf_f, st.backend)
+            ran.add(used)
+            fine.add(contrast_normalise(fm, fr, window_f), z[j])
         acc.add(fr, cv2.resize(wts_of(j), (W, H), interpolation=cv2.INTER_LINEAR))
         if progress and j % 8 == 0:
             progress(0.62 + 0.23 * j / n, "Fusing all-in-focus image...")
     edf = np.clip(acc.result(), 0, 255).astype(np.float32)
+
+    fine_share = None
+    if fine is not None:
+        fine_offset, fine_noise = fine.result()
+        height, fine_share = sff.add_fine_detail(height, fine_offset, fine_noise, max(2, window // 2))
+        del fine
 
     # colour all-in-focus fusion with the same warps and weights
     edf_rgb = None
@@ -538,6 +566,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         "confidence": fit.confidence, "support": support, "um_per_px_capture": um_per_px, "objective": objective.name,
         "objective_spec": objective.to_dict(),
         "frames_in": n_in, "frames_used": int(n), "reversal_at": reversal_at,
+        "reversals": reversals,
         "z_first": float(z[0]), "z_last": float(z[-1]), "fwhm_z": fit.fwhm_z_median,
         "z_orientation": orientation, "z_sign": z_sign if z_labels is None else None,
         "z_um_per_frame_used": scale_used if z_labels is None and z_unit == units.UM else None,
@@ -545,6 +574,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         "ecc_min": float(eccs.min()) if eccs.size else None, "registration_fallbacks": fails,
         "registration_unobservable": unobservable, "support_fraction": float(support.mean()), "n_strips": n_strips,
         "breathing_scale_range": float(max(scales) - min(scales)), "focus_window_px": window,
+        "fine_detail_share": fine_share,
         "measure": st.measure, "backend": "+".join(sorted(ran)), "timings": timings, "warnings": warnings,
         "frame_indices": idx.tolist(), "z_values": z.tolist(),
         "sample_positions": (None if z_labels is not None else

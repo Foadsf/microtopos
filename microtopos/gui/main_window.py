@@ -3918,6 +3918,8 @@ class MainWindow(QMainWindow):
                  f"unobservable {r.get('registration_unobservable', 0)}" if r.get("ecc_mean") is not None else "—"),
                 ("Observed in every frame", f"{r['support_fraction']:.1%}" if r.get("support_fraction") is not None
                  else "—"),
+                ("Capture-resolution detail", f"{r['fine_detail_share']:.0%} used (the rest is within its noise)"
+                 if r.get("fine_detail_share") is not None else "—"),
                 ("DOF ruler (experimental)", f"{r['dof_ruler_um_per_frame']:.4f} µm/frame"
                  if r.get("dof_ruler_um_per_frame") else "—"),
                 ("Session file", f"schema {r['session_schema']}" if r.get("session_schema") else "—"),
@@ -3929,7 +3931,7 @@ class MainWindow(QMainWindow):
         if r.get("timings"):
             self.diag.setPlainText("stage timings (s)\n" + "\n".join(f"  {k}: {v}" for k, v in r["timings"].items())
                                    + f"\nframes used: {r['frames_used']} of {r['frames_in']}"
-                                   + f"\nreversal at: {r.get('reversal_at')}\nfocus window: {r.get('focus_window_px')} px")
+                                   + f"\nreversals at: {r.get('reversals', r.get('reversal_at'))}\nfocus window: {r.get('focus_window_px')} px")
 
     # ================================================================== export / session
     def _need_result(self) -> bool:

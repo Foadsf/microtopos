@@ -24,3 +24,4 @@ docs/node_modules/
 docs/_site/
 .claude/
 packaging/unzipped/
+packaging/macos/work/

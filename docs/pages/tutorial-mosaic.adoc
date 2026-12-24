@@ -20,8 +20,8 @@ TIP: Move by less than about a fifth of the field of view per frame. Faster move
 
 If the view jumps, such as a quick shove or a big move with the lamp blocked, the camera box turns red and the coach line says *Mosaic tracking lost*.
 
-* *Move back over an area already in the mosaic.* The view is relocated against the stored keyframes and mapping continues.
-* If the view cannot be placed for about 40 frames, MicroTopos starts a *separate area* rather than risk a wrong placement corrupting what you have. Areas are not joined automatically (yet), so to keep one mosaic, go back to mapped ground before that happens.
+* *Move back over an area already in the mosaic.* The view is relocated against the stored keyframes and mapping continues. It need not show the same place: about a sixth of the view in common with a mapped one is enough, if the specimen has texture there. After a quick shove within that distance the tracker finds its place by itself.
+* If the view cannot be placed for about 40 frames, MicroTopos starts a *separate area* rather than risk a wrong placement corrupting what you have. When you later pan the separate area onto or beside the first one, the two are joined. If *Track rotation* is on, a join waits until about a third of the view is shared, because the angle must be measured precisely.
 * *Reset mosaic* (kbd:[R]) starts again from scratch.
 
 A scene that suddenly changes completely, for example when you turn the nosepiece, is detected as *View changed*. A banner then asks which objective is now in place.

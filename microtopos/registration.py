@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from scipy import fft as sp_fft
 
 PHASE_MIN_RESPONSE = 0.05  # below this a phase-correlation peak is indistinguishable from noise
 PHASE_MAX_FRACTION = 0.25  # a fallback shift beyond this fraction of the frame is not trusted
@@ -126,6 +127,48 @@ def phase_surface(a: np.ndarray, b: np.ndarray, window: np.ndarray | None = None
     B = np.fft.rfft2((b - b.mean()) * win)
     X = np.conj(A) * B
     return np.fft.fftshift(np.fft.irfft2(X / (np.abs(X) + 1e-9 * float(np.abs(X).max() + 1e-30)), s=(h, w)))
+
+
+# Smallest common part, as a share of the frame, in which overlap_shift looks for a match.
+OVERLAP_MIN = 0.12
+
+
+def overlap_shift(a: np.ndarray, b: np.ndarray, min_overlap: float = OVERLAP_MIN) -> tuple[int, int, float]:
+    """(dx, dy, separation): the integer shift of the content of b relative to a, for frames that share only a part.
+
+    Phase correlation treats the frames as periodic, so it cannot report a shift beyond half a frame, and the part
+    that is not shared counts as noise. Here the frames are zero-padded and the correlation coefficient is computed
+    over the common part alone, for every shift that leaves at least `min_overlap` of the frame in common (masked
+    normalised cross-correlation; D. Padfield, IEEE Trans. Image Process. 21, 2012). A small common part reaches a
+    high coefficient by chance more easily, so shifts are compared by Fisher's z times the root of the number of
+    shared pixels. `separation` is the best shift's value over the best one elsewhere (more than 6 px away): about 1
+    when nothing matches or when the pattern repeats."""
+    h, w = a.shape
+    shape = (sp_fft.next_fast_len(2 * h - 1, True), sp_fft.next_fast_len(2 * w - 1, True))
+
+    def spectrum(x: np.ndarray) -> np.ndarray:
+        return sp_fft.rfft2(x.astype(np.float32), shape)
+
+    a, b, ones = a - a.mean(), b - b.mean(), np.ones((h, w), np.float32)
+    A, A2, B, B2, M = spectrum(a), spectrum(a * a), spectrum(b), spectrum(b * b), spectrum(ones)
+
+    def over_shifts(P: np.ndarray, Q: np.ndarray) -> np.ndarray:  # sum over the common part, at every shift of b
+        return sp_fft.irfft2(np.conj(P) * Q, shape)
+
+    n = np.maximum(np.rint(over_shifts(M, M)), 1.0)
+    sa, sb = over_shifts(A, M), over_shifts(M, B)
+    va, vb = over_shifts(A2, M) - sa * sa / n, over_shifts(M, B2) - sb * sb / n
+    # a common part without texture (0.1 % of the frame's mean variance) has no correlation coefficient
+    textured = np.minimum(va / max(float(a.var()), 1e-12), vb / max(float(b.var()), 1e-12)) > 1e-3 * n
+    usable = textured & (n >= min_overlap * h * w)
+    r = np.where(usable, (over_shifts(A, B) - sa * sb / n) / np.sqrt(np.where(usable, va * vb, 1.0)), 0.0)
+    score = np.arctanh(np.clip(r, -0.999, 0.999)) * np.sqrt(n)
+    iy, ix = np.unravel_index(int(np.argmax(score)), shape)
+    best = float(score[iy, ix])
+    near = np.arange(-6, 7)
+    score[np.ix_((iy + near) % shape[0], (ix + near) % shape[1])] = 0.0
+    dy, dx = (int(i) - (m if i > m // 2 else 0) for i, m in zip((iy, ix), shape, strict=True))
+    return dx, dy, best / max(float(score.max()), 1e-9)
 
 
 def surface_peak(c: np.ndarray) -> tuple[float, float]:

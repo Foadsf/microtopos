@@ -117,7 +117,8 @@ def available_memory_bytes() -> int | None:
 
 
 def estimate_peak_bytes(n: int, ph: int, pw: int) -> int:
-    """Lower-bound peak of the processing stage: processing + aligned + focus volumes and the fit's log volume."""
+    """Estimated peak of the processing stage: processing + aligned + focus volumes, and one more for the fit (it
+    works on blocks of rows and needs less than that in a tall frame)."""
     return int(4 * n * ph * pw * 4 + 12 * ph * pw * 4)
 
 

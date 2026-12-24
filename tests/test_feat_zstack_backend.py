@@ -474,11 +474,13 @@ def test_strip_wise_reconstruction_equals_the_one_piece_reconstruction(monkeypat
     assert int(np.abs(tiled["edf_rgb"].astype(int) - one["edf_rgb"].astype(int)).max()) <= 1
 
 
+@pytest.mark.characterization("strips already lowered the peak; the sweep is longer now because the depth fit no longer copies "
+                              "the focus volume: at 25 frames both paths peak in the metrology step (100 and 84 MB)")
 def test_strip_wise_reconstruction_lowers_peak_memory(monkeypatch):
     import gc
     import tracemalloc
 
-    frames, zs = _sim_sweep(11, n_frames=25, size=(480, 640))
+    frames, zs = _sim_sweep(11, n_frames=75, size=(480, 640))
 
     def peak(settings):
         gc.collect()

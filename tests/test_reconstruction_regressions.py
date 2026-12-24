@@ -268,7 +268,7 @@ def test_refine_depth_reports_the_backend_its_guided_filter_ran_on():
     rng = np.random.default_rng(0)
     z = rng.normal(0, 1, (48, 64)).astype(np.float32)
     guide = rng.normal(0, 1, (48, 64)).astype(np.float32)
-    out, ran = sff.refine_depth(z, np.ones_like(z), guide, 3, backend="cpu")
+    out, ran = sff.refine_depth(z, np.ones_like(z), guide, 3, np.full_like(z, 0.1), backend="cpu")
     assert ran == {"cpu"} and out.shape == z.shape
 
 
@@ -277,7 +277,7 @@ def test_refine_depth_on_opencl_reports_opencl_only(opencl):
     rng = np.random.default_rng(0)
     z = rng.normal(0, 1, (48, 64)).astype(np.float32)
     guide = rng.normal(0, 1, (48, 64)).astype(np.float32)
-    _out, ran = sff.refine_depth(z, np.ones_like(z), guide, 3, backend="opencl")
+    _out, ran = sff.refine_depth(z, np.ones_like(z), guide, 3, np.full_like(z, 0.1), backend="opencl")
     assert ran == {"opencl"}
 
 

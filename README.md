@@ -387,6 +387,7 @@ The left panel is a checklist; each step shows a status chip.
 Tabs: Live (with in-focus outlines and magenta stripes on clipped pixels; "Move slower" hint on fast pans), Mosaic (image mosaic with the stitched height maps as an adjustable colour
 overlay, or heights alone; live camera box), All-in-focus (with grain boundaries,
 experimental super-resolution), Height (height / raw / confidence, profile tool), 3D, Report.
+Import: a grayscale TIFF or OME-TIFF focus stack from another program (File menu), as a height map labelled ESTIMATED.
 Exports: Gwyddion `.gsf`, 32-bit TIFF (NaN = no depth), binary STL (visualisation), each with a validity mask and
 a provenance JSON; report bundle (strict JSON, CSV, PNG, mask), written completely or not at all; versioned
 session files (schema 2), also for a mosaic alone.

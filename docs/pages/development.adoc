@@ -25,6 +25,7 @@ uv run --group dev pytest               # the same checks as unit tests
 | `camera` | capture threads (V4L2/OpenCV, latest-frame pull, reconnect), camera controls, simulator and replay sources (real-time, or ordered with back-pressure)
 | `recording` | one recording writer for the GUI and `microtopos-record` (MJPEG bytes or lossless PNG, checked writes, a manifest kept current) and the validated manifest reader
 | `batch` | deterministic offline reconstruction of a whole recording (`microtopos-batch`)
+| `tiff_stack` | import of a grayscale TIFF or OME-TIFF focus stack: what the file states, what the user has to state, and the reconstruction
 | `backend` | optional OpenCL focus measure with the CPU as reference, parity checks and the benchmark (`microtopos-bench`)
 | `units`, `verdict` | canonical unit ids; typed self-test verdicts shared by the CLI, pytest and the JSON log
 | `kinematics` | motion state machine: DWELL, PAN, Z_SWEEP, OBJECTIVE_CHANGE, from noise-normalised video features with hysteresis

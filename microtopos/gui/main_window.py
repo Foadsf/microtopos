@@ -9,6 +9,7 @@ import math
 import os
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -60,6 +61,7 @@ from .. import (
     response,
     rollingshutter,
     stills,
+    tiff_stack,
     units,
     zstack,
 )
@@ -96,6 +98,7 @@ from ..stacking import stack_frames
 from ..stage import GrblStageDriver, SimulatedStageDriver, StageDriver, capture_z_sweep, list_serial_ports
 from ..superres import dwell_superres, max_useful_scale
 from .objectives_dialog import ObjectivesDialog
+from .stack_dialog import StackDialog
 from .theme import DARK, LIGHT, hex_rgb, stylesheet
 from .widgets import (
     DARK_P99_DN,
@@ -1768,6 +1771,7 @@ class MainWindow(QMainWindow):
     def _build_menus(self):
         file = self.menuBar().addMenu("&File")
         file.addAction("&Open session…", QKeySequence.Open, self._load_session)
+        file.addAction("&Import TIFF focus stack…", self._import_stack)
         file.addAction("&Save session…", QKeySequence.Save, self._save_session)
         file.addSeparator()
         export_menu = file.addMenu("&Export")
@@ -2633,6 +2637,9 @@ class MainWindow(QMainWindow):
         if r.get("z_mode") == "stepped":
             self.notify("This stepped sweep's Z comes from the knob step: calibrate the knob instead.", "warning")
             return
+        if r.get("z_mode") == "imported":
+            self.notify("Import the stack again to change its plane spacing or direction.", "warning")
+            return
         if self.job is not None and self.job.isRunning():
             self.notify("Wait for the running job to finish.", "warning")
             return
@@ -2672,6 +2679,8 @@ class MainWindow(QMainWindow):
         (also reached from the control socket, gui/control.py)."""
         if r.get("z_mode") == "stepped":
             raise ValueError("a stepped sweep's Z comes from the knob step: calibrate the knob instead")
+        if r.get("z_mode") == "imported":
+            raise ValueError("import the stack again to change its plane spacing or direction")
         span = max(1.0, abs(r["z_last"] - r["z_first"]) / (r.get("z_um_per_frame_used") or 1.0))
         _log.info("Set Z on %s: travel %g µm over %.0f frames, direction %s, keep %s", r.get("label"), travel_um,
                   span, direction, keep)
@@ -3253,6 +3262,27 @@ class MainWindow(QMainWindow):
             return
         self._reconstruct(cap)
 
+    def _import_stack(self):
+        """File › Import TIFF focus stack…: reconstruct a stack that another program saved."""
+        p, _ = QFileDialog.getOpenFileName(self, "Import TIFF focus stack", self.settings.value("import_dir", str(Path.home())),
+                                           "TIFF focus stack (*.tif *.tiff)")
+        if not p:
+            return
+        self.settings.setValue("import_dir", str(Path(p).parent))
+        try:
+            info = tiff_stack.inspect_stack(p)
+        except (ValueError, OSError, SyntaxError) as e:  # SyntaxError: the file's OME text is not XML (ParseError)
+            self.notify(f"Not imported: {e}.", "warning")
+            return
+        dlg = StackDialog(self, p, info, self.obj.name, DIRECTIONS)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        pixel_um, step_um, sign = dlg.values()
+        st = replace(self.zst, measure=self.cmb_measure.currentText(), form_order=self.sp_form.value(),
+                     lam_s_um=self._lam_s(self.obj), lam_c_um=self.sp_lc.value(), workers=max(1, (os.cpu_count() or 2) - 1))
+        job = Job(tiff_stack.reconstruct_stack, p, info, pixel_um, step_um, sign, self.obj, st, label="Imported stack")
+        self._start_job(job, self._on_result, main=True)
+
     def _reconstruct_last(self):
         cap = getattr(self, "last_cap", None)
         if cap is not None:
@@ -3416,6 +3446,8 @@ class MainWindow(QMainWindow):
             return "the objective changed"
         if a["height"].shape != b["height"].shape:
             return "the image size differs"
+        if a.get("pose") is None or b.get("pose") is None:
+            return "one of the maps was not captured here (an imported stack)"
         if math.hypot(a["pose"][0] - b["pose"][0], a["pose"][1] - b["pose"][1]) > 2.0:
             return "the stage moved"
         if z_key(a) != z_key(b) or z_key(a).startswith("frames"):
@@ -3890,6 +3922,10 @@ class MainWindow(QMainWindow):
         zs = r.get("z_status")
         if zs == CalStatus.SIMULATED.value:
             status.append("Simulated specimen: heights are simulation truth, not a measurement.")
+        elif r.get("z_mode") == "imported":
+            status.append(f"Imported stack ({html.escape(str(r.get('stack_file')))}): pixel size and Z "
+                          f"({html.escape(str(r.get('z_source')))}) are as given on import. MicroTopos has not checked "
+                          "them.")
         elif units.canon(r["z_unit"]) == units.FRAMES:
             status.append("Z is not calibrated: heights are relative focus progression in camera frames (constant "
                           "knob speed assumed). Use 'Set Z…' to state this sweep's knob travel.")

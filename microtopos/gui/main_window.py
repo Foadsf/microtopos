@@ -3842,7 +3842,7 @@ class MainWindow(QMainWindow):
         if r.get("timings"):
             self.diag.setPlainText("stage timings (s)\n" + "\n".join(f"  {k}: {v}" for k, v in r["timings"].items())
                                    + f"\nframes used: {r['frames_used']} of {r['frames_in']}"
-                                   + f"\nreversal at: {r.get('reversal_at')}\nfocus window: {r.get('focus_window_px')} px")
+                                   + f"\nreversals at: {r.get('reversals', r.get('reversal_at'))}\nfocus window: {r.get('focus_window_px')} px")
 
     # ================================================================== export / session
     def _need_result(self) -> bool:

@@ -70,6 +70,16 @@ def find_optical_reversal(tiles: np.ndarray, min_arm: int = 4) -> int | None:
     return best
 
 
+def _sharpest_at(v: np.ndarray, t: int, cap: int = 12) -> bool:
+    """Whether most tiles are sharper at frame t than on average over the frames around it (v as in _mirror_travel).
+
+    A pass through focus looks like that, and where the specimen is flat it is as symmetric about t as a turnaround
+    is, so the mirror distance cannot tell the two apart. At a turnaround outside the focus planes tiles are at
+    their blurriest instead."""
+    arm = min(t, len(v) - 1 - t, cap)
+    return arm > 0 and float(np.median(v[t] - v[t - arm:t + arm + 1].mean(0))) > 0
+
+
 def _midpoint_tolerance(n: int) -> float:
     """Frames within which per-tile turnaround midpoints count as agreeing (n frames in the sweep)."""
     return max(3.0, 0.06 * n)
@@ -93,24 +103,35 @@ def find_reversal(tiles: np.ndarray, min_prominence: float = 0.5, min_arm: int =
     A tile with two height levels can also show two peaks, so a reversal is accepted only when such
     midpoints agree across many tiles; the estimate is then refined with the mirror score.
 
+    Tiles in focus three times or more leave open which peaks belong to one turnaround. In a sweep that turned back
+    once the first and the last peak do (a tile with two heights peaks twice on each pass); in one that turned back
+    twice their midpoint lies inside the middle pass, and the turnarounds are the midpoints of the first two and of
+    the last two peaks. Each of the three is tried; one where the tiles are not at their sharpest is preferred, then
+    the one whose surroundings mirror best. This function returns one turnaround; find_reversals finds all of them.
+
     When the user turns back and stops near focus, the return pass's peak is the last frame: the curve is still
     rising there. Such an end maximum (or a start maximum, for a sweep that starts near focus) counts as a peak
     when it is prominent, but only if peaks inside the sweep did not already decide, and only if the frames
     around the turnaround mirror each other (BOUNDARY_PEAK_MIRROR_MAX), because a single pass that starts or ends
     sharp on another layer has the same maximum in every tile. Its midpoint (a + last) / 2 is a lower bound of the
-    turnaround (the return peak lies at or beyond the last frame), so the search extends towards that end.
+    turnaround (the return peak lies at or beyond the last frame), so the search extends towards that end. Tiles with
+    a maximum at both ends and one peak between them were in focus three times: each end gives a turnaround with the
+    peak between, and the one that mirrors better is returned.
     """
     from scipy.signal import find_peaks
 
     n = len(tiles)
     lt = np.log(tiles + 1e-6)
-    mids, mids_ends, sides = [], [], [0, 0]  # sides: tiles whose second peak is the first / the last frame
+    mids: tuple[list[float], ...] = ([], [], [])  # per tile: first and last peak, first two peaks, last two peaks
+    from_start, to_end = [], []  # tiles with a maximum at both ends: midpoint of the inner peak and each of them
+    mids_ends, sides = [], [0, 0]  # sides: tiles whose second peak is the first / the last frame
     for j in range(lt.shape[1]):
         tr = np.convolve(np.pad(lt[:, j], 1, mode="edge"), np.ones(3) / 3, mode="valid")
         pk, _ = find_peaks(tr, prominence=min_prominence, distance=4)
         if len(pk) >= 2:
-            mids.append(0.5 * (pk[0] + pk[-1]))
-            mids_ends.append(mids[-1])
+            for pairs, a, b in zip(mids, (0, 0, -2), (-1, 1, -1), strict=True):
+                pairs.append(0.5 * (pk[a] + pk[b]))
+            mids_ends.append(mids[0][-1])
             continue
         # a maximum at either end of the sweep is a peak of the curve mirrored about that end (full reflection,
         # so its prominence is measured against the trough on its one real side)
@@ -119,30 +140,86 @@ def find_reversal(tiles: np.ndarray, min_prominence: float = 0.5, min_arm: int =
         if len(pe) == 2 and len(pk) == 1 and (pe[0] == 0) != (pe[1] == n - 1):  # one inner peak, one end
             mids_ends.append(0.5 * (pe[0] + pe[1]))
             sides[int(pe[1] == n - 1)] += 1
+        elif len(pe) == 3 and len(pk) == 1:  # one inner peak, both ends
+            from_start.append(0.5 * (pe[0] + pe[1]))
+            to_end.append(0.5 * (pe[1] + pe[2]))
     v = (lt - lt.mean(0)) / (lt.std(0) + 1e-6)
-    med = _agreeing_median(mids, n, lt.shape[1])
-    if med is not None:
-        best, best_s = round(med), np.inf
+    found, found_rank = None, (True, np.inf)
+    for med in dict.fromkeys(_agreeing_median(pairs, n, lt.shape[1]) for pairs in mids):
+        if med is None:
+            continue
+        best, best_s, score = round(med), np.inf, np.inf
         for t in range(max(2, int(med) - 6), min(n - 2, int(med) + 7)):
-            s, _ = _mirror_travel(v, t, 15)
+            s, travel = _mirror_travel(v, t, 15)
             if s < best_s:
-                best, best_s = t, s
-        return best
-    med = _agreeing_median(mids_ends, n, lt.shape[1])
-    if med is not None and n >= 2 * min_arm + 1:
+                best, best_s, score = t, s, s / max(travel, 1e-12)
+        rank = (_sharpest_at(v, best), score)
+        if found is None or rank < found_rank:
+            found, found_rank = best, rank
+    if found is not None:
+        return found
+    best, best_score = None, BOUNDARY_PEAK_MIRROR_MAX
+    for ends, (at_start, at_end) in ((mids_ends, sides), (from_start, (1, 0)), (to_end, (0, 1))):
+        med = _agreeing_median(ends, n, lt.shape[1])
+        if med is None or n < 2 * min_arm + 1:
+            continue
         # unless start maxima dominate, the midpoint is a lower bound of the turnaround (the return peak lies at or
         # beyond the last frame): search no further below it than the midpoints themselves may disagree
-        lo = min_arm if sides[0] > sides[1] else max(min_arm, int(np.floor(med - _midpoint_tolerance(n))))
-        hi = n - min_arm if sides[1] > sides[0] else min(n - min_arm, int(med) + 7)
-        best, best_score = None, BOUNDARY_PEAK_MIRROR_MAX
+        lo = min_arm if at_start > at_end else max(min_arm, int(np.floor(med - _midpoint_tolerance(n))))
+        hi = n - min_arm if at_end > at_start else min(n - min_arm, int(med) + 7)
         for t in range(lo, hi):
             mirror, travel = _mirror_travel(v, t, 12)
             score = mirror / max(travel, 1e-12)
             if score < best_score:
                 best, best_score = t, score
-        if best is not None:
-            return best
+    if best is not None:
+        return best
     return find_optical_reversal(tiles)
+
+
+def find_reversals(tiles: np.ndarray) -> list[int]:
+    """Every turnaround of a sweep with unknown z, in frame order: find_reversal, then the same search in the parts
+    on either side of what it found, until no part holds another one.
+
+    Within a part, a turnaround where the tiles are at their sharpest is not accepted: on a flat specimen it is the
+    focus crossing of one pass, and cutting there would halve a good pass. A sweep that turns back a second time
+    right at focus is therefore not split there."""
+    first = find_reversal(tiles)
+    if first is None:
+        return []
+    turns, parts = [first], [(0, first + 1), (first, len(tiles))]
+    while parts:
+        a, b = parts.pop()
+        t = find_reversal(tiles[a:b])
+        if t is None or not 0 < t < b - a - 1:
+            continue
+        lt = np.log(tiles[a:b] + 1e-6)
+        if _sharpest_at((lt - lt.mean(0)) / (lt.std(0) + 1e-6), t):
+            continue
+        turns.append(a + t)
+        parts += [(a, a + t + 1), (a + t, b)]
+    return sorted(turns)
+
+
+# A focus movement is a usable sweep once at least this fraction of the field went blurry -> sharp -> blurry.
+# The live engine, the GUI and the batch tool all decide through this constant (live.SweepCapture.usable), and
+# zstack.reconstruct picks the pass of a sweep that turned back by it.
+MIN_COMPLETENESS = 0.5
+
+
+def completeness(tiles) -> float:
+    """Fraction of field tiles that went blurry -> sharp -> blurry at some point during the sweep.
+
+    A tile counts if some frame k is clearly sharper (> 0.3 in log energy) than the blurriest frame before it
+    AND than the blurriest frame after it. Later refocusing (sharp again at the end) does not undo that.
+    """
+    if len(tiles) < 5:
+        return 0.0
+    t = np.log(np.asarray(tiles) + 1e-6)
+    before = np.minimum.accumulate(t, axis=0)
+    after = np.minimum.accumulate(t[::-1], axis=0)[::-1]
+    ok = ((t - before) > 0.3) & ((t - after) > 0.3)
+    return float(np.mean(ok.any(axis=0)))
 
 
 @dataclass

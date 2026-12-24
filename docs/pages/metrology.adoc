@@ -8,7 +8,7 @@ MicroTopos reports areal surface-texture parameters in the style of ISO 25178. T
 [cols="1,3",options="header"]
 |===
 | Stage | Method
-| Sweep | frames between the detected start and end of the focus movement; a turn back through focus (reversal) is detected and only one direction is used
+| Sweep | frames between the detected start and end of the focus movement; turns back through focus (reversals) are detected and only one pass, the longest that takes the field through focus, is used
 | Registration | sub-pixel translation between consecutive frames (ECC), chained, so small stage drift is removed
 | Focus measure | difference-of-Gaussians band-pass energy per pixel in a window matched to the objective's resolution
 | Depth | a Gaussian (log-parabola) fit through the frames around each pixel's focus peak, on the actual z values; the fit spans 0.65 times the width (FWHM) of the focus curve to each side, and at least two frames, so a slower sweep with more frames gives less height noise. Frames wider than 960 pixels are reduced to that width for this fit. A second fit at the full capture resolution, with a smaller focus window, then adds finer relief where it stands out from that fit's own noise; on a faint texture it adds nothing. The report gives the share used as _Capture-resolution detail_

@@ -51,6 +51,9 @@ class SpecimenSimulator:
         self.stage_y_um = 0.0
         self.focus_z_um = 0.0
         self.axial_ca_um: tuple[float, float, float] | None = None  # see set_colour_specimen
+        # field curvature: (out_h, out_w) map, or None. The pixel is sharp when the focus is at the surface height plus
+        # this value; it stays with the camera frame when the specimen moves. The ground truth is still the surface.
+        self.field_curvature_um: np.ndarray | None = None
         self._build_world()
 
     def set_colour_specimen(self, axial_ca_um: tuple[float, float, float]) -> None:
@@ -146,6 +149,11 @@ class SpecimenSimulator:
         return cv2.warpAffine(world, M, (self.out_w, self.out_h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                               borderMode=cv2.BORDER_REFLECT)
 
+    def _focal_height(self, M: np.ndarray) -> np.ndarray:
+        """The focus position (µm) at which each output pixel is sharp."""
+        z = self._sample(self.world_height_pf, M)
+        return z if self.field_curvature_um is None else z + self.field_curvature_um
+
     def truth_patch(self, stage_x_um: float | None = None, stage_y_um: float | None = None):
         """(albedo, height_um) seen at the stage position without tremor, breathing or blur."""
         sx = self.stage_x_um if stage_x_um is None else stage_x_um
@@ -179,7 +187,7 @@ class SpecimenSimulator:
                 self.stage_x_um, self.stage_y_um, self.focus_z_um, shift, scale)
         alb = self._sample(self.world_albedo_pf, M)
         if blur:
-            z = self._sample(self.world_height_pf, M)
+            z = self._focal_height(M)
             sig = self.objective.defocus_sigma_um(z - self.focus_z_um) / self.um_per_px
             img = _variable_blur(alb, sig)
         else:
@@ -209,7 +217,7 @@ class SpecimenSimulator:
         """One frame of set_colour_specimen: per colour blur at that colour's focus, sensor noise, the Bayer
         mosaic of the three planes, and OpenCV's bilinear demosaic."""
         r = self.rng
-        z = self._sample(self.world_height_pf, M) if blur else None
+        z = self._focal_height(M) if blur else None
         flick = 1.0 + (float(r.normal(0, self.flicker)) if noise else 0.0)
         planes = []
         for c in range(3):

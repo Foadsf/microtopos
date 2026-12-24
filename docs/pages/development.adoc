@@ -33,6 +33,7 @@ uv run --group dev pytest               # the same checks as unit tests
 | `registration`, `focus`, `sff`, `zstack` | sweep registration, focus measures, depth fitting and refinement, all-in-focus fusion, the reconstruction pipeline
 | `metrology`, `export` | ISO 25178-style parameters, filters and grains; GSF, TIFF, STL, report bundle and sessions
 | `optics`, `calibration`, `simulator` | objective model, calibration store and radiometric correction, synthetic specimen renderer
+| `fieldcurvature` | the bowl of an objective's focal surface, measured on a flat specimen: when a map may serve as reference and when the reference applies
 | `objectives` | the user's objective list (`objectives.json`): presets, validation, the one name→optics resolver (also for objectives no longer in the list), edits that carry calibrations across renames
 | `gui` | the Qt (PySide6) window, built on pyqtgraph
 |===
@@ -95,6 +96,15 @@ Every pull request runs the full `pytest` suite on Linux (Python 3.12 and 3.13) 
 * builds for Linux x86-64 (on Ubuntu 22.04, for the oldest glibc) and ARM64, Windows x86-64, and macOS ARM64 and x86-64;
 * runs `--selftest --quick --gui --json` with each built program on its runner (on macOS, the app extracted from the published zip), and attaches each runner's JSON rows to the release;
 * publishes the files with `SHA256SUMS.txt`. PyInstaller is pinned to an exact version.
+
+The macOS app can also be built on Linux, without a Mac, Xcode or Apple's SDK. Releases do not use this yet. `packaging/macos/build.py` puts `microtopos.app` together from a relocatable CPython for macOS, the locked macOS wheels and a small launcher compiled with Zig, and signs it ad hoc with rcodesign; the tools are pinned by checksum in `packaging/macos/toolchain.toml`. `packaging/macos/verify.py` then checks the zip with LLVM's tools and recomputes its signature hashes. Neither runs the program. A manual run builds both zips and has a real Mac of each kind check them with Apple's `codesign` and run their self-test:
+
+[source,bash]
+----
+gh workflow run release.yml --ref BRANCH -f build=macos-from-linux
+----
+
+The approach comes from https://github.com/Foadsf/floss-macos-gui-mwe[floss-macos-gui-mwe].
 
 Linux builds deliberately leave out the system's graphics, X11, font and C++ runtime libraries, so the program uses the user's own drivers.
 

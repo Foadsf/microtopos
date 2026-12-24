@@ -22,7 +22,7 @@ While you turn, the header shows *Sweep* and the coach line reports the share of
 
 image::live-sweep.png[During the sweep: Sweep indicator, frame count and coverage on the coach line, coverage map on the right]
 
-The sweep is used only when at least 50 % of the field has passed completely through focus. A short refocus, or a sweep that stops at sharp, is ignored. The coach line says so, so you know to try again. If you turn back through focus during the sweep, the reversal is detected and only one direction is used.
+The sweep is used only when at least 50 % of the field has passed completely through focus. A short refocus, or a sweep that stops at sharp, is ignored. The coach line says so, so you know to try again. If you turn back through focus during the sweep, once or several times, the reversals are detected and only one pass is used; the warnings in the report name the frames.
 
 TIP: Turning evenly matters more than turning slowly. Until Z is calibrated, heights are measured in frames, so a sweep that speeds up and slows down stretches and squeezes the height scale. With a calibrated knob, use the same even speed you used for calibration.
 

@@ -80,6 +80,8 @@ Measure colour fringes:: on a textured, in-focus colour view held still, estimat
 
 Records averaged dark and flat frames for the current objective, capture size and exposure. Without a blank reference, *Estimate flat while panning* derives the shading from panning the specimen in two directions over 2–3 field widths and stores it labelled as estimated. See xref:tutorial-calibration.adoc#dark-and-flat-frames-step-3-optional[calibration].
 
+*Store field curvature (flat surface)* takes the displayed height map, of a flat textured surface, as the reference for the bowl the current objective puts into every map, and subtracts it from later maps made with the same objective, capture size and colour channel. See xref:tutorial-calibration.adoc#field-curvature-step-3-optional[field curvature].
+
 === 4. Lateral scale
 
 Calibrates µm per pixel with the blue line on a stage micrometer. *Measure lens distortion* estimates radial barrel or pincushion distortion from panning a textured specimen in two directions and undistorts frames before mosaic stitching. See xref:tutorial-calibration.adoc#lateral-scale-step-4[calibration].

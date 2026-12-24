@@ -1,7 +1,9 @@
 """Z-stack reconstruction: segment -> register -> focus volume -> depth -> refine -> all-in-focus -> metrology.
 
 Depth and metrology run at a processing resolution (<= proc_width px wide); the all-in-focus image is fused
-at the capture resolution. Qt-free, so it runs in a worker thread and in the self-tests.
+at the capture resolution. In the same pass over the full frames the depth is fitted a second time, with the smaller
+focus window that resolution allows, and what it adds beyond its own noise goes into the height map (fine_depth;
+`fine_detail_share` in the result, None when the frames are not wider than proc_width). Qt-free, so it runs in a worker thread and in the self-tests.
 
 Z coordinates
   * z_labels given (simulator truth or a measured drive): physical, signed z per frame; orientation "known".
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import collections
 import datetime
+import itertools
 import logging
 import math
 import os
@@ -32,6 +35,7 @@ import numpy as np
 from . import metrology, sff, units
 from .backend import focus_map_backend
 from .calibration import bgr_to_rgb_u8
+from .fieldcurvature import FieldCurvature
 from .focus import brightness_reach_px, contrast_normalise, focus_map, tile_scores
 from .optics import Objective
 from .registration import RegistrationCancelled, register_sweep, warp_scale_shift, warp_support, warp_to_reference
@@ -68,6 +72,7 @@ class ZSettings:
     memory_fraction: float = 0.8  # refuse a job whose estimated peak exceeds this share of available memory
     backend: str = "cpu"  # "cpu" (reference) or "opencl" (focus measure + guided filter; CPU fallback; see backend.py)
     correct_breathing: bool = False  # EXPERIMENTAL: per-frame magnification drift from the pair scales, folded into the warps
+    fine_depth: bool = True  # frames wider than proc_width: add relief detail from a second fit at capture resolution
     allow_tiling: bool = True  # strip-wise (tiled) reconstruction to bound peak memory when RAM is tight
 
 
@@ -206,11 +211,43 @@ def hand_sweep_z(positions: np.ndarray, keep: np.ndarray) -> np.ndarray:
     return cum[np.asarray(keep)]
 
 
+FIELD_CURVATURE_NOTE = "Field curvature"  # how every warning about it starts, so a rescale can replace them
+
+
+def _subtract_field_curvature(heights: dict[str, np.ndarray], ref: FieldCurvature | None, objective: str,
+                              frame: tuple[int, int], channel: str, z_unit: str, oriented: bool) -> dict:
+    """`heights` (maps covering the whole frame) with the reference's surface subtracted, and its provenance:
+    `field_curvature` (None without a reference; else whether it was applied, why not, and the reference itself),
+    `field_curvature_um` (the surface subtracted) when it was, and `warnings` when it was refused."""
+    if ref is None:
+        return {**heights, "field_curvature": None, "warnings": []}
+    why = ref.refusal(objective, frame, channel, z_unit, oriented)
+    prov = {"applied": not why, "why_not": why, "corner_um": ref.corner_um, "reference": ref.to_json()}
+    if why:
+        return {**heights, "field_curvature": prov,
+                "warnings": [f"{FIELD_CURVATURE_NOTE} not corrected: {why}."]}
+    surface = ref.surface(next(iter(heights.values())).shape)
+    return {**{k: (h - surface).astype(np.float32) for k, h in heights.items()}, "field_curvature": prov,
+            "field_curvature_um": surface, "warnings": []}
+
+
+def field_curvature_text(result: dict) -> str:
+    """One line on the field-curvature correction of a result, for the report."""
+    fc = result.get("field_curvature")
+    if not fc:
+        return "not corrected (no reference)"
+    if not fc["applied"]:
+        return f"not corrected: {fc['why_not']}"
+    ref = FieldCurvature.from_json(fc["reference"])
+    return f"subtracted, reference {ref.describe()}"
+
+
 def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objective: Objective, um_per_px: float,
                 z_unit: str, z_um_per_frame: float | None = None, settings: ZSettings | None = None,
                 progress=None, cancelled=None, sample_pos: np.ndarray | None = None,
                 z_sign: int | None = None,
-                color_frames: Sequence[np.ndarray] | None = None) -> dict:
+                color_frames: Sequence[np.ndarray] | None = None, field_curvature: FieldCurvature | None = None,
+                focus_channel: str = "luma") -> dict:
     """frames: radiometrically corrected luma (uint8 or float32), all the same size; um_per_px is THEIR pixel size.
     A sequence that is not a list is taken to produce its frames when asked (live.SweepFrames decodes the camera's
     JPEG), so each is asked for as few times as possible.
@@ -222,6 +259,9 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
     color_frames: full-resolution colour (BGR or grey; uint8, uint16 or float on the 0..255 scale) image per frame,
     aligned with `frames`; when given, an all-in-focus colour image is fused with the same warps and weights and
     returned as `edf_rgb` (uint8 RGB).
+    field_curvature: the objective's field-curvature reference; subtracted from the heights before any levelling when
+    it belongs to this objective, frame size and `focus_channel` (the channel `frames` were measured on) and the
+    heights are signed µm. Otherwise the heights stay as they are and `field_curvature` in the result says why.
     """
     st = settings or ZSettings()
     z_unit = units.canon(z_unit)
@@ -283,23 +323,25 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
         check_cancel()
         tiles.append(tile)
     tiles = np.array(tiles)
-    reversal_at = None
+    reversals: list[int] = []
     if z_labels is not None:
         z_all = np.asarray(z_labels, np.float64)
         a, b = sff.monotonic_segments_from_z(z_all)[0]
         idx = np.arange(a, b)
         z = z_all[idx]
-        if b - a < n_in:
-            reversal_at = int(b if a == 0 else a)
+        reversals = [int(e) for e in (a, b) if 0 < e < n_in]
         orientation, scale_used = "known", None
     else:
+        # turnarounds and the choice of the pass at the density the detectors were made for; frame numbers of the sweep
         stride = sff.coarse_stride(n_in)
-        t = sff.find_reversal(tiles[::stride])
-        if t is not None:
-            reversal_at = t = t * stride
-            idx = np.arange(0, t + 1) if t + 1 >= n_in - t else np.arange(t, n_in)
-        else:
-            idx = np.arange(n_in)
+        reversals = [t * stride for t in sff.find_reversals(tiles[::stride])]
+        # one pass, both turnaround frames included: the longest that takes the field through focus, because a longer
+        # one that starts or stops at focus has no peak to fit there; the longest of all when none does
+        edges = [0, *reversals, n_in - 1]
+        passes = [(a, b + 1) for a, b in itertools.pairwise(edges)]
+        through = [sff.completeness(tiles[a:b:stride]) >= sff.MIN_COMPLETENESS for a, b in passes]
+        used = max(range(len(passes)), key=lambda k: (through[k], passes[k][1] - passes[k][0]))
+        idx = np.arange(*passes[used])
         keep = moving_frames(tiles[idx], stride)
         pos = (sample_pos if sample_pos is not None else np.arange(n_in, dtype=np.float64))[idx]
         z = hand_sweep_z(pos, keep)
@@ -312,11 +354,18 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
                             "inverted. State the direction (Z scale step) to fix the sign.")
         if z_unit == units.UM:
             warnings.append("Hand-sweep Z scale assumes a constant knob speed during the sweep.")
+    # the turnaround the pass used starts at (the one it ends at, for the first pass)
+    reversal_at = max((r for r in reversals if r <= int(np.min(idx))), default=reversals[0]) if reversals else None
     if reversal_at is not None:
-        part = "first pass" if int(np.min(idx)) < reversal_at else "return pass"
-        warnings.append(f"Focus direction reversed at frame {reversal_at}; used the longer monotonic part, the "
-                        f"{part} ({len(idx)} of {n_in} frames)"
+        where = f"frame {reversals[0]}" if len(reversals) == 1 else (
+            "frames " + ", ".join(map(str, reversals[:-1])) + f" and {reversals[-1]}")
+        warnings.append(f"Focus direction reversed at {where}; used one monotonic part only, frames {int(np.min(idx))} "
+                        f"to {int(np.max(idx))} ({len(idx)} of {n_in} frames)"
                         + ("; a stated direction refers to that pass." if z_labels is None else "."))
+        if z_labels is None and not through[used]:
+            warnings.append(f"No single pass between the turnarounds took {sff.MIN_COMPLETENESS:.0%} of the field "
+                            "completely through focus; heights where focus lies at the end of the pass are missing or "
+                            "unreliable. Sweep again in one direction.")
     if z_labels is not None and len(idx) > 1:
         # A motorised stage settles at each position, and frames keep arriving meanwhile: several frames share one z.
         # The peak fit runs over consecutive samples, so a window of them spanning one or two distinct z values has no
@@ -421,7 +470,8 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
 
         # 4 ---- depth -------------------------------------------------------------------------------------
         step("depth", 0.5, "Fitting depth and confidence...")
-        fit = sff.fit_depth(fv, z, st.conf_threshold)
+        half_window = sff.peak_half_window(fv[:, ::sff.WIDTH_STRIDE, ::sff.WIDTH_STRIDE], z)
+        fit = sff.fit_depth(fv, z, st.conf_threshold, half_window)
         wts = sff.softmax_weights_inplace(fv)  # fv is not needed any more: becomes the fusion weights
         del fv
         for k in range(n):
@@ -502,14 +552,34 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
     # 5 ---- all-in-focus at capture resolution ---------------------------------------------------------
     step("edf", 0.62, "Fusing all-in-focus image...")
     acc = sff.EDFAccumulator((H, W))
+    fine = None
+    if st.fine_depth and f > 1.0 and half_window > 0 and np.isfinite(height).any():
+        centre = np.where(np.isfinite(height), height, np.nanmedian(height)).astype(np.float32)
+        fine = sff.FinePeak(cv2.resize(centre, (W, H), interpolation=cv2.INTER_LINEAR), half_window)
+        window_f, psf_f = objective.focus_window_px(um_per_px), objective.psf_sigma_px(um_per_px)
     for j, full_frame in enumerate(in_order(lambda i: frames[i], idx, st.workers)):
         check_cancel()
         Wf = rescale_warp(warps[j], f)
         fr = warp_to_reference(full_frame.astype(np.float32), Wf)
+        if fine is not None:
+            fm, used = focus_map_backend(fr, st.measure, window_f, psf_f, st.backend)
+            ran.add(used)
+            fine.add(contrast_normalise(fm, fr, window_f), z[j])
         acc.add(fr, cv2.resize(wts_of(j), (W, H), interpolation=cv2.INTER_LINEAR))
         if progress and j % 8 == 0:
             progress(0.62 + 0.23 * j / n, "Fusing all-in-focus image...")
     edf = np.clip(acc.result(), 0, 255).astype(np.float32)
+
+    fine_share = None
+    if fine is not None:
+        fine_offset, fine_noise = fine.result()
+        height, fine_share = sff.add_fine_detail(height, fine_offset, fine_noise, max(2, window // 2))
+        del fine
+    # only now: the second fit looks for the focus where it is, which is on the curved surface
+    curvature = _subtract_field_curvature({"height": height, "height_raw": fit.z_raw}, field_curvature, objective.name,
+                                          (H, W), focus_channel, z_unit, orientation in ("known", "stated"))
+    warnings += curvature.pop("warnings")
+    height, z_raw_map = curvature.pop("height"), curvature.pop("height_raw")
 
     # colour all-in-focus fusion with the same warps and weights
     edf_rgb = None
@@ -551,10 +621,11 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
     return {
         **m,
         "edf": edf, "edf_proc": edf_proc.astype(np.float32), "edf_rgb": edf_rgb,
-        "height": height, "height_raw": fit.z_raw,
+        "height": height, "height_raw": z_raw_map, **curvature, "focus_channel": focus_channel,
         "confidence": fit.confidence, "support": support, "um_per_px_capture": um_per_px, "objective": objective.name,
         "objective_spec": objective.to_dict(),
         "frames_in": n_in, "frames_used": int(n), "reversal_at": reversal_at,
+        "reversals": reversals,
         "z_first": float(z[0]), "z_last": float(z[-1]), "fwhm_z": fit.fwhm_z_median,
         "z_orientation": orientation, "z_sign": z_sign if z_labels is None else None,
         "z_um_per_frame_used": scale_used if z_labels is None and z_unit == units.UM else None,
@@ -562,6 +633,7 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
         "ecc_min": float(eccs.min()) if eccs.size else None, "registration_fallbacks": fails,
         "registration_unobservable": unobservable, "support_fraction": float(support.mean()), "n_strips": n_strips,
         "breathing_scale_range": float(max(scales) - min(scales)), "focus_window_px": window,
+        "fine_detail_share": fine_share,
         "measure": st.measure, "backend": "+".join(sorted(ran)), "timings": timings, "warnings": warnings,
         "frame_indices": idx.tolist(), "z_values": z.tolist(),
         "sample_positions": (None if z_labels is not None else
@@ -569,6 +641,13 @@ def reconstruct(frames: Sequence[np.ndarray], z_labels: np.ndarray | None, objec
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
     }
 
+
+
+def _unsigned_field_curvature(ref: FieldCurvature | None, objective: Objective, r: dict) -> dict:
+    """The refusal of a reference for a stepped sweep `r` whose direction was not stated (reconstruct sees z labels
+    and cannot know that their sign was assumed)."""
+    return _subtract_field_curvature({}, ref, objective.name, r["edf"].shape[:2], r["focus_channel"], r["z_unit"],
+                                     oriented=False)
 
 
 STEPPED_MIN_PAUSES = 7  # the depth fit needs this many z positions (reconstruct's own floor)
@@ -582,6 +661,7 @@ def reconstruct_stepped(frames: Sequence[np.ndarray], step_um: float, objective:
                         z_sign: int | None = None, settings: ZSettings | None = None, progress=None, cancelled=None,
                         color_frames: Sequence[np.ndarray] | None = None, min_still: int = sff.PLATEAU_MIN_STILL,
                         step_source: str = "", travel_um: float | None = None, positions=None,
+                        field_curvature: FieldCurvature | None = None, focus_channel: str = "luma",
                         stride: int = 1) -> dict:
     """A stepped hand sweep: the user turns the fine focus by the same number of scale divisions, lets go, waits, and
     turns again. Each pause (sff.find_plateaus) is one z position, `step_um` apart (the knob's µm per division times
@@ -598,6 +678,7 @@ def reconstruct_stepped(frames: Sequence[np.ndarray], step_um: float, objective:
     surfaces at a high magnification) are put back where the sweep spent the time for them (sff.place_unseen_stops),
     so the pauses on both sides keep their true distance. positions: capture time of each frame (camera frame
     numbers), for those durations; default the frame index.
+    field_curvature, focus_channel: as in reconstruct; not subtracted while z_sign is None.
 
     stride: look for the pauses on every stride-th frame only; the averages still take every frame of a pause. More
     frames per pause split more pauses in two, fewer lose the short ones, so neither is right for every sweep. The app
@@ -667,7 +748,8 @@ def reconstruct_stepped(frames: Sequence[np.ndarray], step_um: float, objective:
               len(pl.runs), [list(frames_of(*p)) for p in pl.runs], [float(pos[a]) for a, _ in pl.runs], stops.tolist(), step_um,
               travel_um)
     r = reconstruct(avg, z, objective, um_per_px, units.UM, settings=settings, progress=progress,
-                    cancelled=cancelled, color_frames=avg_c)
+                    cancelled=cancelled, color_frames=avg_c, field_curvature=field_curvature if z_sign else None,
+                    focus_channel=focus_channel)
     warn = [f"Stepped sweep: {len(pl.runs)} pauses found in {len(frames)} frames, taken as {step_um:g} µm apart"
             + (f" ({step_source})" if step_source else "") + ". "
             + (f"Stops numbered with the dial travel ({travel_um:g} µm)." if travel_um is not None else
@@ -676,6 +758,9 @@ def reconstruct_stepped(frames: Sequence[np.ndarray], step_um: float, objective:
     warn += stop_warn
     if z_sign is None:
         warn.append("Sweep direction unknown: the relief may be inverted. State the direction (Z scale step).")
+        unsigned = _unsigned_field_curvature(field_curvature, objective, r)
+        warn += unsigned.pop("warnings")
+        r = {**r, **unsigned}
     used = [pl.runs[i] for i in r["frame_indices"]]
     return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
             "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
@@ -689,12 +774,13 @@ def reconstruct_stepped(frames: Sequence[np.ndarray], step_um: float, objective:
 def reconstruct_marked_stops(stops: list[np.ndarray], step_um: float, objective: Objective, um_per_px: float,
                              z_sign: int | None = None, settings: ZSettings | None = None, progress=None,
                              cancelled=None, color_stops: list[np.ndarray] | None = None, step_source: str = "",
-                             travel_um: float | None = None) -> dict:
+                             travel_um: float | None = None, field_curvature: FieldCurvature | None = None,
+                             focus_channel: str = "luma") -> dict:
     """A stepped hand sweep whose stops the user marked one by one (Enter at each stop, live.LiveEngine.mark_stop):
     `stops` holds one image per stop (the average of its frames), in order, `step_um` apart. Nothing is detected
     or guessed: stop k is at z = k * step_um * sign. The dial travel, when given, is only checked: travel / step
     should be the number of marked stops less one, else the result says that a stop was marked twice or missed,
-    or a turn was not the stated size. z_sign as in reconstruct_stepped."""
+    or a turn was not the stated size. z_sign, field_curvature and focus_channel as in reconstruct_stepped."""
     if not (step_um > 0 and math.isfinite(step_um)):
         raise ValueError("the step must be a positive number of µm")
     if z_sign not in (None, 1, -1):
@@ -717,7 +803,12 @@ def reconstruct_marked_stops(stops: list[np.ndarray], step_um: float, objective:
     z = np.arange(len(stops), dtype=np.float64) * step_um * (z_sign or 1)
     _log.info("stepped capture: %d marked stops, step %g um, travel %s", len(stops), step_um, travel_um)
     r = reconstruct([np.asarray(f, np.float32) for f in stops], z, objective, um_per_px, units.UM, settings=settings,
-                    progress=progress, cancelled=cancelled, color_frames=color_stops)
+                    progress=progress, cancelled=cancelled, color_frames=color_stops,
+                    field_curvature=field_curvature if z_sign else None, focus_channel=focus_channel)
+    if z_sign is None:
+        unsigned = _unsigned_field_curvature(field_curvature, objective, r)
+        warn += unsigned.pop("warnings")
+        r = {**r, **unsigned}
     return {**r, "warnings": warn + r["warnings"], "z_orientation": "stated" if z_sign else "unknown",
             "z_sign": z_sign, "z_mode": "stepped", "z_step_um": float(step_um), "z_step_source": step_source,
             "stepped_marked": len(stops), "stepped_stops": list(range(len(stops))), "z_travel_um": travel_um,
@@ -728,19 +819,37 @@ def reconstruct_marked_stops(stops: list[np.ndarray], step_um: float, objective:
 HEIGHT_ARRAYS = ("height", "height_raw", "height_reconstructed")
 
 
-def rescale_heights(result: dict, factor: float, new_unit: str, settings: ZSettings | None = None) -> dict:
+def rescale_heights(result: dict, factor: float, new_unit: str, settings: ZSettings | None = None,
+                    field_curvature: FieldCurvature | None = None, oriented: bool | None = None) -> dict:
     """A new result with every height scaled by `factor` (sign included) and metrology recomputed.
 
     Used when the user states the travel or direction of a hand sweep after it was reconstructed. All height
     operators (form removal, Gaussian filters, 3-point levelling, exclusion masks) are linear or commute with a
     scale, so scaling the fitted depth, and the depth from before the height tools, is exact.
+
+    The field curvature is a property of the optics in µm and does not scale with this sweep: what was subtracted is
+    added back first, and the reference is subtracted from the rescaled heights, if they are signed µm. field_curvature:
+    the reference to use, default the one the result was given at reconstruction. oriented: whether the direction is
+    known after the rescale (default: as in the result). A plane that a height tool removed stays removed, but it was
+    chosen on the old heights; level again if the points must read exactly zero.
     """
     if not np.isfinite(factor) or factor == 0:
         raise ValueError("scale factor must be finite and non-zero")
     out = dict(result)
-    for k in HEIGHT_ARRAYS:
-        if isinstance(result.get(k), np.ndarray):
-            out[k] = (result[k] * factor).astype(np.float32)
+    before = result.get("field_curvature_um")
+    prov = result.get("field_curvature")
+    heights = {k: ((result[k] + before if isinstance(before, np.ndarray) else result[k]) * factor).astype(np.float32)
+               for k in HEIGHT_ARRAYS if isinstance(result.get(k), np.ndarray)}
+    if field_curvature is None and prov:
+        field_curvature = FieldCurvature.from_json(prov["reference"])
+    if oriented is None:
+        oriented = result.get("z_orientation") in ("known", "stated")
+    out.pop("field_curvature_um", None)
+    curvature = _subtract_field_curvature(heights, field_curvature, result["objective"],
+                                          result["edf"].shape[:2] if field_curvature is not None else (0, 0),
+                                          result.get("focus_channel", "luma"), units.canon(new_unit), oriented)
+    curvature_warn = curvature.pop("warnings")
+    out.update(curvature)
     z_vals = [v * factor for v in result.get("z_values", [])]
     if factor < 0:
         z_vals.reverse()
@@ -787,5 +896,6 @@ def rescale_heights(result: dict, factor: float, new_unit: str, settings: ZSetti
     extra_warn = (["Repeatability cleared: Z scale of this sweep was changed after comparison."]
                   if rep_cleared else [])
     out["warnings"] = [w for w in result.get("warnings", []) if not metrology.is_metrology_warning(w)
-                       and "Sweep direction unknown" not in w] + extra_warn + metro_warn
+                       and "Sweep direction unknown" not in w and not w.startswith(FIELD_CURVATURE_NOTE)
+                       ] + curvature_warn + extra_warn + metro_warn
     return out

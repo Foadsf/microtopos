@@ -1,0 +1,21 @@
+# Pinned tools for building the macOS app on Linux (packaging/macos/build.py). Every download is refused unless its
+# SHA-256 matches. To move to another version, change url and sha256 together.
+
+[tools.zig]        # C compiler and linker with the libSystem stubs, for the launcher (MIT)
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
+sha256 = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+bin = "zig-x86_64-linux-0.16.0/zig"
+
+[tools.rcodesign]  # Apple code signing, reimplemented (MPL-2.0)
+url = "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002"
+bin = "apple-codesign-0.29.0-x86_64-unknown-linux-musl/rcodesign"
+
+# CPython for macOS, relocatable (https://github.com/astral-sh/python-build-standalone)
+[python.arm64]
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
+sha256 = "608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255"
+
+[python.x86_64]
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-apple-darwin-install_only_stripped.tar.gz"
+sha256 = "c6383b7e07bfda82bde259e716b1a66b57e794601bc883c4a60a14d5685fa995"

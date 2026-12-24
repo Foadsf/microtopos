@@ -194,6 +194,34 @@ def test_the_kept_frames_lower_the_height_noise():
     assert noise[1] == pytest.approx(0.5 * noise[4], rel=0.2), noise
 
 
+def test_a_dense_sweep_that_turned_back_twice_is_reconstructed_from_its_one_full_pass():
+    """601 frames from focus down and out, up through focus, and back to focus. The turnarounds are looked for on every
+    4th frame (on all of them neither is found); they, the pass and its heights are in frames of the whole sweep."""
+    step = 13 / 600
+    zs = np.concatenate([np.arange(0, -3, -step), np.arange(-3, 3.5, step), np.arange(3.5, 0, -step)])
+    down, up = int(np.argmin(zs)), int(np.argmax(zs))
+    r = _reconstruct(_frames(zs, 2.0), np.arange(len(zs)))
+    assert len(r["reversals"]) == 2 and np.abs(np.subtract(r["reversals"], (down, up))).max() <= 4, r["reversals"]
+    assert r["reversal_at"] == r["reversals"][0]
+    assert any("frames {} and {}".format(*r["reversals"]) in w for w in r["warnings"]), r["warnings"]
+    assert r["frames_used"] == r["reversals"][1] - r["reversals"][0] + 1  # every frame of the pass, both ends included
+    slope = np.polyfit(HEIGHTS[12:-12, 12:-12].ravel(), r["height_raw"][12:-12, 12:-12].ravel(), 1)[0]
+    assert slope == pytest.approx(1 / step, rel=0.05)  # source frames per unit of height
+
+
+def test_each_kept_frame_is_decoded_once_for_the_depth_and_once_at_capture_resolution(monkeypatch):
+    """Decoding is most of what a kept JPEG costs, so the second depth fit and the all-in-focus image share one."""
+    asked = []
+    bgr = live.KeptJpeg.bgr
+    monkeypatch.setattr(live.KeptJpeg, "bgr", lambda kept: asked.append(kept.data) or bgr(kept))
+    recipe = live.FrameRecipe("luma", False, None, RadiometricCorrector(), None)
+    kept = [live.KeptJpeg(_jpeg(f), recipe) for f in _frames(np.linspace(-4, 4, 60), 1.0)]
+    r = zstack.reconstruct(live.SweepFrames(kept), np.linspace(0, 60, 60), resolve(OBJECTIVE, objset=BUILTIN), 1.0,
+                           "um", None, zstack.ZSettings(workers=2, proc_width=80))
+    assert r["frames_used"] == 60 and r["fine_detail_share"] is not None  # the second fit ran
+    assert [asked.count(k.data) for k in kept[1:]] == [2] * 59  # the first one is also asked for its size
+
+
 def test_a_dense_sweep_that_does_not_fit_in_memory_is_thinned_and_says_so(monkeypatch):
     zs = np.linspace(-4, 4, 300)
     frames = _frames(zs, 2.0)

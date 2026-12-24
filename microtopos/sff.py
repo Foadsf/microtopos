@@ -71,6 +71,16 @@ def find_optical_reversal(tiles: np.ndarray, min_arm: int = 4) -> int | None:
     return best
 
 
+def _sharpest_at(v: np.ndarray, t: int, cap: int = 12) -> bool:
+    """Whether most tiles are sharper at frame t than on average over the frames around it (v as in _mirror_travel).
+
+    A pass through focus looks like that, and where the specimen is flat it is as symmetric about t as a turnaround
+    is, so the mirror distance cannot tell the two apart. At a turnaround outside the focus planes tiles are at
+    their blurriest instead."""
+    arm = min(t, len(v) - 1 - t, cap)
+    return arm > 0 and float(np.median(v[t] - v[t - arm:t + arm + 1].mean(0))) > 0
+
+
 def _midpoint_tolerance(n: int) -> float:
     """Frames within which per-tile turnaround midpoints count as agreeing (n frames in the sweep)."""
     return max(3.0, 0.06 * n)
@@ -94,24 +104,35 @@ def find_reversal(tiles: np.ndarray, min_prominence: float = 0.5, min_arm: int =
     A tile with two height levels can also show two peaks, so a reversal is accepted only when such
     midpoints agree across many tiles; the estimate is then refined with the mirror score.
 
+    Tiles in focus three times or more leave open which peaks belong to one turnaround. In a sweep that turned back
+    once the first and the last peak do (a tile with two heights peaks twice on each pass); in one that turned back
+    twice their midpoint lies inside the middle pass, and the turnarounds are the midpoints of the first two and of
+    the last two peaks. Each of the three is tried; one where the tiles are not at their sharpest is preferred, then
+    the one whose surroundings mirror best. This function returns one turnaround; find_reversals finds all of them.
+
     When the user turns back and stops near focus, the return pass's peak is the last frame: the curve is still
     rising there. Such an end maximum (or a start maximum, for a sweep that starts near focus) counts as a peak
     when it is prominent, but only if peaks inside the sweep did not already decide, and only if the frames
     around the turnaround mirror each other (BOUNDARY_PEAK_MIRROR_MAX), because a single pass that starts or ends
     sharp on another layer has the same maximum in every tile. Its midpoint (a + last) / 2 is a lower bound of the
-    turnaround (the return peak lies at or beyond the last frame), so the search extends towards that end.
+    turnaround (the return peak lies at or beyond the last frame), so the search extends towards that end. Tiles with
+    a maximum at both ends and one peak between them were in focus three times: each end gives a turnaround with the
+    peak between, and the one that mirrors better is returned.
     """
     from scipy.signal import find_peaks
 
     n = len(tiles)
     lt = np.log(tiles + 1e-6)
-    mids, mids_ends, sides = [], [], [0, 0]  # sides: tiles whose second peak is the first / the last frame
+    mids: tuple[list[float], ...] = ([], [], [])  # per tile: first and last peak, first two peaks, last two peaks
+    from_start, to_end = [], []  # tiles with a maximum at both ends: midpoint of the inner peak and each of them
+    mids_ends, sides = [], [0, 0]  # sides: tiles whose second peak is the first / the last frame
     for j in range(lt.shape[1]):
         tr = np.convolve(np.pad(lt[:, j], 1, mode="edge"), np.ones(3) / 3, mode="valid")
         pk, _ = find_peaks(tr, prominence=min_prominence, distance=4)
         if len(pk) >= 2:
-            mids.append(0.5 * (pk[0] + pk[-1]))
-            mids_ends.append(mids[-1])
+            for pairs, a, b in zip(mids, (0, 0, -2), (-1, 1, -1), strict=True):
+                pairs.append(0.5 * (pk[a] + pk[b]))
+            mids_ends.append(mids[0][-1])
             continue
         # a maximum at either end of the sweep is a peak of the curve mirrored about that end (full reflection,
         # so its prominence is measured against the trough on its one real side)
@@ -120,30 +141,86 @@ def find_reversal(tiles: np.ndarray, min_prominence: float = 0.5, min_arm: int =
         if len(pe) == 2 and len(pk) == 1 and (pe[0] == 0) != (pe[1] == n - 1):  # one inner peak, one end
             mids_ends.append(0.5 * (pe[0] + pe[1]))
             sides[int(pe[1] == n - 1)] += 1
+        elif len(pe) == 3 and len(pk) == 1:  # one inner peak, both ends
+            from_start.append(0.5 * (pe[0] + pe[1]))
+            to_end.append(0.5 * (pe[1] + pe[2]))
     v = (lt - lt.mean(0)) / (lt.std(0) + 1e-6)
-    med = _agreeing_median(mids, n, lt.shape[1])
-    if med is not None:
-        best, best_s = round(med), np.inf
+    found, found_rank = None, (True, np.inf)
+    for med in dict.fromkeys(_agreeing_median(pairs, n, lt.shape[1]) for pairs in mids):
+        if med is None:
+            continue
+        best, best_s, score = round(med), np.inf, np.inf
         for t in range(max(2, int(med) - 6), min(n - 2, int(med) + 7)):
-            s, _ = _mirror_travel(v, t, 15)
+            s, travel = _mirror_travel(v, t, 15)
             if s < best_s:
-                best, best_s = t, s
-        return best
-    med = _agreeing_median(mids_ends, n, lt.shape[1])
-    if med is not None and n >= 2 * min_arm + 1:
+                best, best_s, score = t, s, s / max(travel, 1e-12)
+        rank = (_sharpest_at(v, best), score)
+        if found is None or rank < found_rank:
+            found, found_rank = best, rank
+    if found is not None:
+        return found
+    best, best_score = None, BOUNDARY_PEAK_MIRROR_MAX
+    for ends, (at_start, at_end) in ((mids_ends, sides), (from_start, (1, 0)), (to_end, (0, 1))):
+        med = _agreeing_median(ends, n, lt.shape[1])
+        if med is None or n < 2 * min_arm + 1:
+            continue
         # unless start maxima dominate, the midpoint is a lower bound of the turnaround (the return peak lies at or
         # beyond the last frame): search no further below it than the midpoints themselves may disagree
-        lo = min_arm if sides[0] > sides[1] else max(min_arm, int(np.floor(med - _midpoint_tolerance(n))))
-        hi = n - min_arm if sides[1] > sides[0] else min(n - min_arm, int(med) + 7)
-        best, best_score = None, BOUNDARY_PEAK_MIRROR_MAX
+        lo = min_arm if at_start > at_end else max(min_arm, int(np.floor(med - _midpoint_tolerance(n))))
+        hi = n - min_arm if at_end > at_start else min(n - min_arm, int(med) + 7)
         for t in range(lo, hi):
             mirror, travel = _mirror_travel(v, t, 12)
             score = mirror / max(travel, 1e-12)
             if score < best_score:
                 best, best_score = t, score
-        if best is not None:
-            return best
+    if best is not None:
+        return best
     return find_optical_reversal(tiles)
+
+
+def find_reversals(tiles: np.ndarray) -> list[int]:
+    """Every turnaround of a sweep with unknown z, in frame order: find_reversal, then the same search in the parts
+    on either side of what it found, until no part holds another one.
+
+    Within a part, a turnaround where the tiles are at their sharpest is not accepted: on a flat specimen it is the
+    focus crossing of one pass, and cutting there would halve a good pass. A sweep that turns back a second time
+    right at focus is therefore not split there."""
+    first = find_reversal(tiles)
+    if first is None:
+        return []
+    turns, parts = [first], [(0, first + 1), (first, len(tiles))]
+    while parts:
+        a, b = parts.pop()
+        t = find_reversal(tiles[a:b])
+        if t is None or not 0 < t < b - a - 1:
+            continue
+        lt = np.log(tiles[a:b] + 1e-6)
+        if _sharpest_at((lt - lt.mean(0)) / (lt.std(0) + 1e-6), t):
+            continue
+        turns.append(a + t)
+        parts += [(a, a + t + 1), (a + t, b)]
+    return sorted(turns)
+
+
+# A focus movement is a usable sweep once at least this fraction of the field went blurry -> sharp -> blurry.
+# The live engine, the GUI and the batch tool all decide through this constant (live.SweepCapture.usable), and
+# zstack.reconstruct picks the pass of a sweep that turned back by it.
+MIN_COMPLETENESS = 0.5
+
+
+def completeness(tiles) -> float:
+    """Fraction of field tiles that went blurry -> sharp -> blurry at some point during the sweep.
+
+    A tile counts if some frame k is clearly sharper (> 0.3 in log energy) than the blurriest frame before it
+    AND than the blurriest frame after it. Later refocusing (sharp again at the end) does not undo that.
+    """
+    if len(tiles) < 5:
+        return 0.0
+    t = np.log(np.asarray(tiles) + 1e-6)
+    before = np.minimum.accumulate(t, axis=0)
+    after = np.minimum.accumulate(t[::-1], axis=0)[::-1]
+    ok = ((t - before) > 0.3) & ((t - after) > 0.3)
+    return float(np.mean(ok.any(axis=0)))
 
 
 @dataclass
@@ -584,6 +661,102 @@ def refine_depth(z: np.ndarray, conf: np.ndarray, guide: np.ndarray, radius: int
     share = np.clip(SMOOTHED_NOISE_SHARE * around(np.square(sd)) / np.maximum(removed, 1e-12), 0.0, 1.0)
     out = (zn + share * (sm - zn)) * (zr + 1e-9)
     return out.astype(np.float32), ran
+
+
+class FinePeak:
+    """The focus peak fitted a second time, at another (finer) resolution than the depth map it starts from, without
+    keeping a focus volume: the sums of the least-squares fit are collected frame by frame.
+
+    centre: the z each pixel's window is centred on (finite everywhere). half_window: z units; the frames within it of
+    the centre take part, which near an end of the sweep leaves a one-sided window, as in fit_depth. The model is
+    fit_depth's: a parabola in log focus."""
+
+    def __init__(self, centre: np.ndarray, half_window: float):
+        if not half_window > 0:
+            raise ValueError("the fine fit needs a positive half window")
+        self.centre, self.half_window = centre.astype(np.float32), float(half_window)
+        self._m = np.zeros((5, *centre.shape), np.float32)  # sums of u^0..u^4, u = (z - centre) / half_window
+        self._t = np.zeros((3, *centre.shape), np.float32)  # sums of y, y u, y u^2
+        self._yy = np.zeros(centre.shape, np.float32)
+        # the first log focus inside each pixel's own window, subtracted: float32 sums of large values lose the peak
+        self._y0 = np.zeros(centre.shape, np.float32)
+
+    def add(self, fm: np.ndarray, z: float) -> None:
+        """One frame's focus map (the shape of `centre`) taken at focus position z."""
+        with ThreadPoolExecutor(_FIT_THREADS) as pool:  # pixels are independent, and numpy releases the GIL
+            list(pool.map(lambda y: self._add_rows(y, fm, z), range(0, len(self.centre), _FIT_ROWS)))
+
+    def _add_rows(self, y0: int, fm: np.ndarray, z: float) -> None:
+        rows = slice(y0, y0 + _FIT_ROWS)
+        u = (np.float32(z) - self.centre[rows]) / np.float32(self.half_window)
+        w = (np.abs(u) <= 1.0).astype(np.float32)
+        if not w.any():
+            return
+        y = _log_focus(fm[rows])
+        self._y0[rows] = np.where((self._m[0, rows] == 0) & (w > 0), y, self._y0[rows])
+        y = (y - self._y0[rows]) * w
+        self._yy[rows] += y * y
+        for j in range(5):
+            self._m[j, rows] += w
+            if j < 3:
+                self._t[j, rows] += y
+                y *= u
+            w *= u
+
+    def result(self) -> tuple[np.ndarray, np.ndarray]:
+        """(offset of the peak from the centre, its standard error), z units; NaN where fewer than 5 frames took part,
+        the curve has no maximum, or the maximum lies outside the window."""
+        with ThreadPoolExecutor(_FIT_THREADS) as pool:
+            parts = list(pool.map(self._solve_rows, range(0, len(self.centre), _FIT_ROWS)))
+        offset, noise = (np.concatenate(maps) for maps in zip(*parts, strict=True))
+        return offset, noise
+
+    def _solve_rows(self, y0: int) -> tuple[np.ndarray, np.ndarray]:
+        rows = slice(y0, y0 + _FIT_ROWS)
+        m, t = self._m[:, rows].astype(np.float64), self._t[:, rows].astype(np.float64)
+        # inverse of the symmetric normal matrix [[m4, m3, m2], [m3, m2, m1], [m2, m1, m0]] for (a, b, c)
+        i11, i12, i13 = m[2] * m[0] - m[1] ** 2, m[2] * m[1] - m[3] * m[0], m[3] * m[1] - m[2] ** 2
+        i22, i23, i33 = m[4] * m[0] - m[2] ** 2, m[3] * m[2] - m[4] * m[1], m[4] * m[2] - m[3] ** 2
+        det = m[4] * i11 + m[3] * i12 + m[2] * i13
+        with np.errstate(divide="ignore", invalid="ignore"):
+            a = (i11 * t[2] + i12 * t[1] + i13 * t[0]) / det
+            b = (i12 * t[2] + i22 * t[1] + i23 * t[0]) / det
+            c = (i13 * t[2] + i23 * t[1] + i33 * t[0]) / det
+            u = -b / (2.0 * a)
+            var = np.maximum(self._yy[rows] - a * t[2] - b * t[1] - c * t[0], 0.0) / np.maximum(m[0] - 3.0, 1.0)
+            se = np.sqrt(var * (i22 + 4.0 * u * i12 + 4.0 * u * u * i11) / det) / (2.0 * np.abs(a))
+            ok = (m[0] >= 5) & (det > 1e-9) & (a < 0) & (np.abs(u) <= 1.0) & np.isfinite(se)
+        h = self.half_window
+        return (np.where(ok, u * h, np.nan).astype(np.float32), np.where(ok, se * h, np.nan).astype(np.float32))
+
+
+def add_fine_detail(height: np.ndarray, offset: np.ndarray, noise: np.ndarray, radius: int) -> tuple[np.ndarray, float]:
+    """`height` plus the part of a finer fit's `offset` from it that is not explained by the fit's own noise.
+
+    offset, noise: FinePeak.result() for a centre interpolated from `height`, on a grid at least as fine. Around each
+    pixel the mean square of the offset is compared with the variance its noise accounts for; the rest is relief that
+    the coarser fit had averaged away, and its share of the total is the share of the offset that is added (the local
+    Wiener weight, the counterpart of refine_depth's). Where noise explains it all, `height` stays as it was.
+    Returns (height, mean share over the valid pixels)."""
+    ok = np.isfinite(offset)
+    size = height.shape[::-1]
+
+    def to_grid(a: np.ndarray) -> np.ndarray:
+        return cv2.resize(np.where(ok, a, 0.0).astype(np.float32), size, interpolation=cv2.INTER_AREA)
+
+    n = np.maximum(cv2.resize(ok.astype(np.float32), size, interpolation=cv2.INTER_AREA), 1e-6)
+    d, var = to_grid(offset) / n, to_grid(np.square(noise)) / n
+    known = np.isfinite(height) & (n > 0.5)
+    side = REFINE_STATS_WINDOWS * (2 * radius + 1)
+
+    def around(a: np.ndarray) -> np.ndarray:
+        return cv2.boxFilter(np.where(known, a, 0.0).astype(np.float32), cv2.CV_32F, (side, side), normalize=False,
+                             borderType=cv2.BORDER_REFLECT)
+
+    total = around(d * d)
+    share = np.where(known, np.clip(1.0 - around(var) / np.maximum(total, 1e-20), 0.0, 1.0), 0.0)
+    out = np.where(known, height + share * d, height).astype(np.float32)
+    return out, float(share[known].mean()) if known.any() else 0.0
 
 
 # ---------------------------------------------------------------------------------------------- fusion

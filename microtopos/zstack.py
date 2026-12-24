@@ -117,7 +117,8 @@ def available_memory_bytes() -> int | None:
 
 
 def estimate_peak_bytes(n: int, ph: int, pw: int) -> int:
-    """Lower-bound peak of the processing stage: processing + aligned + focus volumes and the fit's log volume."""
+    """Estimated peak of the processing stage: processing + aligned + focus volumes, and one more for the fit (it
+    works on blocks of rows and needs less than that in a tall frame)."""
     return int(4 * n * ph * pw * 4 + 12 * ph * pw * 4)
 
 
@@ -341,6 +342,12 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     support = cv2.erode(support.astype(np.uint8), np.ones((2 * r + 1, 2 * r + 1), np.uint8),
                         borderType=cv2.BORDER_CONSTANT, borderValue=1).astype(bool)
     ran = set()
+
+    def focus_of(img: np.ndarray) -> np.ndarray:
+        fm, used = focus_map_backend(img, st.measure, window, psf_px, st.backend)
+        ran.add(used)
+        return contrast_normalise(fm, img, window)
+
     edf_proc = np.zeros((ph, pw), np.float32)
 
     if n_strips == 1:
@@ -352,9 +359,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         for k in range(n):
             if k % 16 == 0:
                 check_cancel()
-            fv[k], used = focus_map_backend(aligned[k], st.measure, window, psf_px, st.backend)
-            fv[k] = contrast_normalise(fv[k], aligned[k], window)
-            ran.add(used)
+            fv[k] = focus_of(aligned[k])
         done("focus")
 
         # 4 ---- depth -------------------------------------------------------------------------------------
@@ -378,9 +383,22 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
         z_fit = np.empty((ph, pw), np.float32)
         z_raw = np.empty((ph, pw), np.float32)
         conf = np.empty((ph, pw), np.float32)
+        z_noise = np.empty((ph, pw), np.float32)
         peak_idx = np.empty((ph, pw), np.int32)
         wts16 = np.empty((n, ph, pw), np.uint16)
         fwhm_samples = []
+        # the peak-fit window is one number for the whole field (sff.peak_half_window), measured on the same pixels
+        # as in the one-piece path; fitting each strip with its own would leave steps between strips
+        m = sff.WIDTH_STRIDE
+        sparse = np.empty((n, len(range(0, ph, m)), len(range(0, pw, m))), np.float32)
+        full = np.empty((ph, pw), np.float32)
+        for k in range(n):
+            if k % 16 == 0:
+                check_cancel()
+            warp_to_reference(proc_frame(k), warps[k], out=full)
+            sparse[k] = focus_of(full)[::m, ::m]
+        half_window = sff.peak_half_window(sparse, z)
+        del sparse, full
         for rows in np.array_split(np.arange(ph), n_strips):
             y0, y1 = int(rows[0]), int(rows[-1]) + 1
             r0, r1 = max(0, y0 - halo), min(ph, y1 + halo)
@@ -395,21 +413,20 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
                 # last bits of OpenCV's fixed-point coordinates) and only the strip's rows are kept
                 warp_to_reference(proc_frame(k), warps[k], out=full)
                 aligned[k] = full[r0:r1]
-                fv[k], used = focus_map_backend(aligned[k], st.measure, window, psf_px, st.backend)
-                fv[k] = contrast_normalise(fv[k], aligned[k], window)
-                ran.add(used)
-            sfit = sff.fit_depth(fv[:, core], z, st.conf_threshold)
+                fv[k] = focus_of(aligned[k])
+            sfit = sff.fit_depth(fv[:, core], z, st.conf_threshold, half_window)
             w = sff.softmax_weights_inplace(fv[:, core])
             for k in range(n):
                 edf_proc[y0:y1] += w[k] * aligned[k, core]
             wts16[:, y0:y1] = np.clip(np.rint(w * 65535.0), 0, 65535).astype(np.uint16)
             z_fit[y0:y1], z_raw[y0:y1], conf[y0:y1], peak_idx[y0:y1] = (sfit.z, sfit.z_raw, sfit.confidence,
                                                                           sfit.peak_index)
+            z_noise[y0:y1] = sfit.z_noise
             fwhm_samples.append(sfit.fwhm_z_samples)
             del aligned, fv, w, sfit, full
         samples = np.concatenate(fwhm_samples)
         fwhm = float(np.nanmedian(samples)) if samples.size else float("nan")
-        fit = sff.DepthFit(z_fit, z_raw, conf, peak_idx, fwhm, samples)
+        fit = sff.DepthFit(z_fit, z_raw, conf, peak_idx, fwhm, samples, z_noise)
         done("focus")
         step("depth", 0.5, "Fitting depth and confidence...")
 
@@ -419,7 +436,7 @@ def reconstruct(frames: list[np.ndarray], z_labels: np.ndarray | None, objective
     fit.z[~support] = np.nan
     fit.confidence[~support] = 0.0
     check_cancel()
-    height, used = sff.refine_depth(fit.z, fit.confidence, edf_proc, radius=max(2, window // 2),
+    height, used = sff.refine_depth(fit.z, fit.confidence, edf_proc, max(2, window // 2), fit.z_noise,
                                     backend=st.backend)
     ran |= used  # the guided filter can run on OpenCL even when the focus measure has no OpenCL version
     height[~support] = np.nan
